@@ -14,6 +14,7 @@ export function TiltCard({ children, className = '', intensity = 7 }: TiltCardPr
   });
 
   const handleMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'mouse') return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const el = ref.current;
     if (!el) return;

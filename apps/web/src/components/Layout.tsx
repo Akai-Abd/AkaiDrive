@@ -50,14 +50,16 @@ export function Layout() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+      } else if (e.key === 'Escape' && sidebarOpen) {
+        setSidebarOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [sidebarOpen]);
 
   return (
-    <div className="relative min-h-screen flex overflow-x-hidden bg-slate-50 dark:bg-[#050816] text-slate-900 dark:text-slate-100">
+    <div className="relative min-h-dvh flex overflow-x-clip bg-slate-50 dark:bg-[#050816] text-slate-900 dark:text-slate-100">
       {/* Ambient 3D-feel Moving Aurora Backdrop */}
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden z-0">
         <div className="animate-float-slow absolute -top-32 -left-24 w-[420px] h-[420px] rounded-full bg-indigo-500/20 dark:bg-indigo-600/20 blur-[110px]" />
@@ -75,7 +77,7 @@ export function Layout() {
 
       {/* Floating Glassmorphic Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-68 p-3 flex flex-col transition-transform duration-300 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] h-dvh p-3 flex flex-col transition-transform duration-300 lg:sticky lg:top-0 lg:w-68 lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
@@ -108,7 +110,7 @@ export function Layout() {
               <span className="flex items-center gap-2">
                 <Search className="w-3.5 h-3.5" /> Quick search...
               </span>
-              <kbd className="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-[10px] font-mono">
+              <kbd className="hidden sm:inline-block px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-[10px] font-mono">
                 ⌘K
               </kbd>
             </button>
@@ -180,11 +182,11 @@ export function Layout() {
 
       {/* Main Content */}
       <div className="relative z-10 flex-1 flex flex-col min-w-0">
-        <header className="h-14 lg:hidden px-4 flex items-center justify-between glass-panel rounded-none border-x-0 border-t-0">
+        <header className="sticky top-0 z-20 h-14 lg:hidden px-3 sm:px-4 flex items-center justify-between glass-panel rounded-none border-x-0 border-t-0">
           <button
             type="button"
             onClick={() => setSidebarOpen(true)}
-            className="p-2 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800"
+            className="p-2 -ml-1 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800"
             aria-label="Open navigation"
           >
             <Menu className="w-5 h-5" />
@@ -195,14 +197,14 @@ export function Layout() {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="p-2 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800"
+            className="p-2 -mr-1 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800"
             aria-label="Search"
           >
             <Search className="w-4 h-4" />
           </button>
         </header>
 
-        <main className="flex-1 p-4 md:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main className={`flex-1 p-3.5 sm:p-5 md:p-6 lg:p-8 max-w-7xl w-full mx-auto ${tasks.length > 0 ? 'pb-24 sm:pb-8' : ''}`}>
           <AnimatePresence mode="wait">
             <motion.div
               key={location.pathname}
@@ -222,7 +224,7 @@ export function Layout() {
         <motion.div
           initial={{ opacity: 0, y: 20, scale: 0.96 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          className="fixed bottom-4 right-4 z-50 w-96 max-w-[calc(100vw-2rem)] rounded-2xl glass-panel overflow-hidden shadow-2xl"
+          className="fixed bottom-3 left-3 right-3 sm:left-auto sm:right-4 sm:bottom-4 z-50 sm:w-96 rounded-2xl glass-panel overflow-hidden shadow-2xl"
         >
           <div className="px-4 py-2.5 bg-gradient-to-r from-indigo-600 to-cyan-600 text-white flex items-center justify-between text-sm font-semibold">
             <span>Uploads ({tasks.length})</span>

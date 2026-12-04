@@ -130,10 +130,10 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
     }`;
 
   return (
-    <div className={`min-h-screen ${embed ? 'p-3' : 'p-6 md:p-10'} bg-slate-100 dark:bg-[#050816]`}>
-      <div className="max-w-5xl mx-auto space-y-5">
+    <div className={`min-h-dvh ${embed ? 'p-2.5 sm:p-3' : 'p-3.5 sm:p-6 md:p-10'} bg-slate-100 dark:bg-[#050816]`}>
+      <div className="max-w-5xl mx-auto space-y-4 sm:space-y-5">
         {!embed && (
-          <header className="flex items-center justify-between glass-panel rounded-2xl px-5 py-3.5">
+          <header className="flex items-center justify-between gap-2 glass-panel rounded-2xl px-4 sm:px-5 py-3 sm:py-3.5">
             <div className="flex items-center gap-2.5 font-bold">
               <Cloud className="w-5 h-5 text-indigo-500" />
               <span>AkaiDrive Shared</span>
@@ -145,10 +145,10 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
         )}
 
         {data.type === 'file' && data.file ? (
-          <div className="glass-panel rounded-2xl p-6 space-y-4">
+          <div className="glass-panel rounded-2xl p-4 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl font-bold">{data.file.name}</h1>
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-xl font-bold break-words">{data.file.name}</h1>
                 <p className="text-xs text-slate-500">
                   {formatBytes(data.file.sizeBytes)} · {data.file.mimeType}
                 </p>
@@ -243,12 +243,12 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                 </button>
               ))}
               {data.files?.map((f) => (
-                <div key={f.id} className="py-2.5 flex items-center justify-between gap-2 text-sm">
+                <div key={f.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <FileIcon className="w-4 h-4 text-slate-400 shrink-0" />
                     <span className="truncate font-medium">{f.name}</span>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0 text-xs">
+                  <div className="flex flex-wrap items-center gap-3 shrink-0 text-xs pl-6 sm:pl-0">
                     <span className="text-slate-500">{formatBytes(f.sizeBytes)}</span>
                     <button
                       type="button"

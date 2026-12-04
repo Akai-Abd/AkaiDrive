@@ -340,7 +340,7 @@ export function SettingsPage() {
 
           <form onSubmit={(e) => void saveRetention(e)} className="p-5 rounded-2xl glass-panel space-y-3">
             <h2 className="font-bold">Admin: Recycle Bin Retention</h2>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <input
                 type="number"
                 min="1"
@@ -361,7 +361,7 @@ export function SettingsPage() {
           </form>
 
           <form onSubmit={(e) => void saveGoogleOAuth(e)} className="p-5 rounded-2xl glass-panel space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-bold">Admin: Google OAuth Configuration</h2>
               <span className="text-xs text-slate-500">Source: {oauthSource}</span>
             </div>
@@ -429,8 +429,8 @@ export function SettingsPage() {
                         const reqEmail = u.driveAccessEmail || u.email;
                         return (
                           <div key={u.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
-                            <div>
-                              <div className="flex items-center gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <span className="font-semibold">{u.name}</span>
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
@@ -448,13 +448,13 @@ export function SettingsPage() {
                                       : 'Declined'}
                                 </span>
                               </div>
-                              <div className="text-xs text-slate-500">
+                              <div className="text-xs text-slate-500 break-all">
                                 Google email: <span className="font-medium text-slate-700 dark:text-slate-300">{reqEmail}</span>
                                 {reqEmail !== u.email && <> · Account: {u.email}</>}
                                 {u.driveAccessRequestedAt && <> · Requested {formatRelativeTime(u.driveAccessRequestedAt)}</>}
                               </div>
                             </div>
-                            <div className="flex items-center gap-2.5">
+                            <div className="flex flex-wrap items-center gap-2.5">
                               <button
                                 type="button"
                                 onClick={() => {
@@ -529,8 +529,8 @@ export function SettingsPage() {
             <div className="divide-y divide-slate-200/50 dark:divide-slate-800/70 text-sm">
               {[...adminUsers].reverse().map((u) => (
                 <div key={u.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold">{u.name}</span>
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
@@ -560,11 +560,11 @@ export function SettingsPage() {
                         </span>
                       )}
                     </div>
-                    <div className="text-xs text-slate-500">
+                    <div className="text-xs text-slate-500 break-all">
                       {u.email} · Joined {formatRelativeTime(u.createdAt)}
                     </div>
                   </div>
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
                       onClick={() => {

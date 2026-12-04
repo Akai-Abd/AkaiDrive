@@ -79,13 +79,13 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                   navigate(`/files?q=${encodeURIComponent(f.name)}`);
                   onClose();
                 }}
-                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl hover:bg-indigo-500/10 text-left text-sm"
+                className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-2 px-3 py-2.5 rounded-xl hover:bg-indigo-500/10 text-left text-sm"
               >
-                <span className="flex items-center gap-2 min-w-0">
+                <span className="flex items-center gap-2 min-w-0 w-full sm:w-auto">
                   <FileIcon className="w-4 h-4 text-indigo-400 shrink-0" />
                   <span className="truncate font-medium">{f.name}</span>
                 </span>
-                <span className="text-xs text-slate-400 shrink-0">
+                <span className="text-xs text-slate-400 shrink-0 pl-6 sm:pl-0">
                   {formatBytes(f.sizeBytes)} · {f.storageAccountName}
                 </span>
               </button>

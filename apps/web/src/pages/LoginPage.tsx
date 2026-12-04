@@ -123,7 +123,7 @@ export function LoginPage() {
   };
 
   return (
-    <div className="relative min-h-screen flex items-center justify-center p-4 md:p-8 overflow-hidden bg-slate-100 dark:bg-[#050816]">
+    <div className="relative min-h-dvh flex items-center justify-center p-3.5 sm:p-6 md:p-8 overflow-x-clip bg-slate-100 dark:bg-[#050816]">
       <div aria-hidden="true" className="pointer-events-none fixed inset-0">
         <div className="animate-float-slow absolute -top-24 -left-24 w-[460px] h-[460px] rounded-full bg-indigo-500/25 blur-[120px]" />
         <div className="animate-float-reverse absolute bottom-0 right-0 w-[440px] h-[440px] rounded-full bg-cyan-500/20 blur-[120px]" />
@@ -187,7 +187,7 @@ export function LoginPage() {
         <motion.div
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
-          className="w-full max-w-md mx-auto rounded-3xl glass-panel p-7 md:p-8 space-y-6"
+          className="w-full max-w-md mx-auto rounded-3xl glass-panel p-5 sm:p-7 md:p-8 space-y-5 sm:space-y-6"
         >
           <div className="flex items-center gap-3">
             <div className="p-2.5 rounded-2xl bg-gradient-to-br from-indigo-500 to-cyan-500 text-white shadow-lg shadow-indigo-500/30">
@@ -340,7 +340,7 @@ export function LoginPage() {
             )}
           </div>
 
-          <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800/80 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+          <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <span>Zero-disk streaming</span>
             <div className="flex items-center gap-3">
               <Link to="/privacy" className="hover:underline font-medium">

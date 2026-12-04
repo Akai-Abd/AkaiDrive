@@ -35,7 +35,7 @@ export function Modal({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-2.5 sm:p-4 bg-slate-950/60 backdrop-blur-sm"
           onClick={onClose}
         >
           <motion.div
@@ -43,10 +43,10 @@ export function Modal({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 8 }}
             transition={{ type: 'spring', stiffness: 360, damping: 28 }}
-            className={`w-full ${maxWidthClass} glass-panel rounded-2xl overflow-hidden`}
+            className={`w-full ${maxWidthClass} max-h-[90dvh] flex flex-col glass-panel rounded-2xl overflow-hidden`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-200/70 dark:border-slate-700/60 flex items-start justify-between gap-3">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200/70 dark:border-slate-700/60 flex items-start justify-between gap-3 shrink-0">
               <div className="min-w-0">
                 <h2 className="text-base font-bold truncate">{title}</h2>
                 {subtitle && (
@@ -64,7 +64,7 @@ export function Modal({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5">{children}</div>
+            <div className="p-4 sm:p-5 overflow-y-auto">{children}</div>
           </motion.div>
         </motion.div>
       )}

@@ -274,19 +274,19 @@ export function StorageAccountsPage() {
               </button>
             </div>
           ) : (
-            <form onSubmit={(e) => void requestDriveAccess(e)} className="flex flex-wrap items-center gap-2.5">
+            <form onSubmit={(e) => void requestDriveAccess(e)} className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5">
               <input
                 type="email"
                 required
                 value={requestEmail}
                 onChange={(e) => setRequestEmail(e.target.value)}
                 placeholder="Google account email (e.g. you@gmail.com)"
-                className="flex-1 min-w-[220px] px-3.5 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
+                className="w-full sm:flex-1 sm:min-w-[220px] px-3.5 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
               />
               <button
                 type="submit"
                 disabled={requestBusy}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-indigo-500/25"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-indigo-500/25"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 {requestBusy
@@ -332,7 +332,7 @@ export function StorageAccountsPage() {
                 <span className="font-semibold">Drive:</span> {c.conflictDataJson?.providerName} (
                 {formatBytes(c.conflictDataJson?.providerSizeBytes)})
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => void resolve(c.id, 'keep_akaidrive')}
@@ -372,11 +372,11 @@ export function StorageAccountsPage() {
                 ? Math.min(100, Math.round((acc.quotaUsedBytes / acc.quotaTotalBytes) * 100))
                 : 0;
             return (
-              <TiltCard key={acc.id} intensity={3} className="p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-4">
+              <TiltCard key={acc.id} intensity={3} className="p-4 sm:p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
                   <div className="space-y-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-base">{acc.displayName}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-base break-words">{acc.displayName}</span>
                       <span
                         className={`px-2 py-0.5 rounded-full text-[11px] font-semibold capitalize ${
                           acc.status === 'connected'
@@ -389,11 +389,11 @@ export function StorageAccountsPage() {
                         {acc.status.replace('_', ' ')}
                       </span>
                     </div>
-                    <div className="text-xs text-slate-500">
+                    <div className="text-xs text-slate-500 break-all sm:break-normal">
                       {acc.accountEmail} · Available: {formatBytes(acc.quotaAvailableBytes)}
                       {acc.lastSyncedAt ? ` · Synced ${formatRelativeTime(acc.lastSyncedAt)}` : ''}
                     </div>
-                    {acc.lastError && <div className="text-xs text-rose-500">{acc.lastError}</div>}
+                    {acc.lastError && <div className="text-xs text-rose-500 break-words">{acc.lastError}</div>}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 text-xs">

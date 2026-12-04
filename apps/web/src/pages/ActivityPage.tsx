@@ -42,11 +42,12 @@ export function ActivityPage() {
             Audit trail of uploads, file changes, sharing, and Drive sync actions.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
+            aria-label="Filter activity by status"
+            className="flex-1 sm:flex-initial px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
           >
             <option value="">All statuses</option>
             <option value="success">Success</option>
@@ -56,7 +57,7 @@ export function ActivityPage() {
             type="button"
             disabled={rows.length === 0}
             onClick={() => setConfirmClear(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-500 hover:bg-rose-500/10 disabled:opacity-40 text-sm font-semibold"
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-500 hover:bg-rose-500/10 disabled:opacity-40 text-sm font-semibold"
           >
             <Trash2 className="w-4 h-4" /> Clear Log History
           </button>
@@ -78,20 +79,25 @@ export function ActivityPage() {
           <table className="w-full text-sm text-left">
             <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
               <tr>
-                <th className="p-3">Time</th>
+                <th className="hidden md:table-cell p-3">Time</th>
                 <th className="p-3">Action</th>
                 <th className="p-3">Status</th>
-                <th className="p-3">Details</th>
+                <th className="hidden md:table-cell p-3">Details</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
               {rows.map((r) => (
                 <tr key={r.id}>
-                  <td className="p-3 text-xs text-slate-500 whitespace-nowrap">
+                  <td className="hidden md:table-cell p-3 text-xs text-slate-500 whitespace-nowrap">
                     {new Date(r.createdAt).toLocaleString()}
                   </td>
-                  <td className="p-3 font-mono text-xs">{r.action}</td>
-                  <td className="p-3">
+                  <td className="p-3 min-w-0">
+                    <div className="font-mono text-xs break-all">{r.action}</div>
+                    <div className="md:hidden text-[11px] text-slate-500 mt-0.5">
+                      {new Date(r.createdAt).toLocaleString()}
+                    </div>
+                  </td>
+                  <td className="p-3 align-top md:align-middle">
                     <span
                       className={`px-2 py-0.5 rounded-full text-xs font-medium ${
                         r.status === 'success'
@@ -102,7 +108,7 @@ export function ActivityPage() {
                       {r.status}
                     </span>
                   </td>
-                  <td className="p-3 text-xs text-slate-500 font-mono truncate max-w-md">
+                  <td className="hidden md:table-cell p-3 text-xs text-slate-500 font-mono truncate max-w-md">
                     {JSON.stringify(r.metadata)}
                   </td>
                 </tr>

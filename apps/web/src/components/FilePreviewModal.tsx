@@ -73,24 +73,24 @@ export function FilePreviewModal({
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-2 sm:p-4"
       onClick={onClose}
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.94, y: 12 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
-        className="glass-panel rounded-2xl max-w-5xl w-full max-h-[90vh] flex flex-col overflow-hidden"
+        className="glass-panel rounded-2xl max-w-5xl w-full max-h-[92dvh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-3.5 border-b border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between gap-3">
+        <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between gap-2.5">
           <div className="min-w-0">
             <span className="font-semibold text-sm truncate block">{file.name}</span>
-            <span className="text-[11px] text-slate-400">
+            <span className="text-[11px] text-slate-400 truncate block">
               {file.sizeBytes !== undefined ? `${formatBytes(file.sizeBytes)} · ` : ''}
               {file.mimeType}
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {kind === 'image' && (
               <button
                 type="button"
@@ -104,15 +104,16 @@ export function FilePreviewModal({
             {allowDownload && downloadUrl && (
               <a
                 href={downloadUrl}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
+                aria-label="Download"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold"
               >
-                <Download className="w-3.5 h-3.5" /> Download
+                <Download className="w-3.5 h-3.5" /> <span className="hidden sm:inline">Download</span>
               </a>
             )}
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800"
+              className="p-2 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800"
               aria-label="Close preview"
             >
               <X className="w-4 h-4" />
@@ -120,7 +121,7 @@ export function FilePreviewModal({
           </div>
         </div>
 
-        <div className="p-4 flex-1 overflow-auto flex items-center justify-center bg-slate-950/30 min-h-[300px]">
+        <div className="p-2.5 sm:p-4 flex-1 overflow-auto flex items-center justify-center bg-slate-950/30 min-h-[240px]">
           {kind === 'image' ? (
             <img
               src={contentUrl}

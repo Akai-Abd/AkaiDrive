@@ -148,42 +148,49 @@ export function RecycleBinPage() {
                       />
                     </th>
                     <th className="p-3">File</th>
-                    <th className="p-3">Size</th>
-                    <th className="p-3">Drive Account</th>
-                    <th className="p-3">Deleted</th>
+                    <th className="hidden md:table-cell p-3">Size</th>
+                    <th className="hidden md:table-cell p-3">Drive Account</th>
+                    <th className="hidden md:table-cell p-3">Deleted</th>
                     <th className="p-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
                   {files.map((f) => (
                     <tr key={f.id}>
-                      <td className="p-3">
+                      <td className="p-3 align-top md:align-middle">
                         <input
                           type="checkbox"
                           checked={selectedIds.has(f.id)}
                           onChange={() => toggleSelect(f.id)}
-                          className="accent-indigo-600"
+                          className="accent-indigo-600 mt-1 md:mt-0"
                         />
                       </td>
-                      <td className="p-3 font-medium">{f.name}</td>
-                      <td className="p-3 text-slate-500">{formatBytes(f.sizeBytes)}</td>
-                      <td className="p-3 text-slate-500 text-xs">{f.storageAccountName}</td>
-                      <td className="p-3 text-slate-500 text-xs">{formatRelativeTime(f.deletedAt)}</td>
-                      <td className="p-3 text-right space-x-2">
-                        <button
-                          type="button"
-                          onClick={() => void restore(f.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-500/10"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" /> Restore
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPurgeTarget(f)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" /> Delete Forever
-                        </button>
+                      <td className="p-3 font-medium min-w-0">
+                        <div className="break-words">{f.name}</div>
+                        <div className="md:hidden text-xs text-slate-500 mt-0.5">
+                          {formatBytes(f.sizeBytes)} · {f.storageAccountName} · {formatRelativeTime(f.deletedAt)}
+                        </div>
+                      </td>
+                      <td className="hidden md:table-cell p-3 text-slate-500">{formatBytes(f.sizeBytes)}</td>
+                      <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{f.storageAccountName}</td>
+                      <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{formatRelativeTime(f.deletedAt)}</td>
+                      <td className="p-3 text-right">
+                        <div className="inline-flex flex-wrap justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void restore(f.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-500/10"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" /> Restore
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPurgeTarget(f)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Delete Forever
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -203,40 +210,47 @@ export function RecycleBinPage() {
                     <tr>
                       <th className="p-3 w-8"></th>
                       <th className="p-3">File</th>
-                      <th className="p-3">Size</th>
-                      <th className="p-3">Drive Account</th>
+                      <th className="hidden md:table-cell p-3">Size</th>
+                      <th className="hidden md:table-cell p-3">Drive Account</th>
                       <th className="p-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
                     {missingFiles.map((f) => (
                       <tr key={f.id}>
-                        <td className="p-3">
+                        <td className="p-3 align-top md:align-middle">
                           <input
                             type="checkbox"
                             checked={selectedIds.has(f.id)}
                             onChange={() => toggleSelect(f.id)}
-                            className="accent-indigo-600"
+                            className="accent-indigo-600 mt-1 md:mt-0"
                           />
                         </td>
-                        <td className="p-3 font-medium">{f.name}</td>
-                        <td className="p-3 text-slate-500">{formatBytes(f.sizeBytes)}</td>
-                        <td className="p-3 text-slate-500 text-xs">{f.storageAccountName}</td>
-                        <td className="p-3 text-right space-x-2">
-                          <button
-                            type="button"
-                            onClick={() => void restore(f.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-400/50 text-indigo-500 text-xs hover:bg-indigo-500/10"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" /> Try Restore from Drive
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPurgeTarget(f)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" /> Remove
-                          </button>
+                        <td className="p-3 font-medium min-w-0">
+                          <div className="break-words">{f.name}</div>
+                          <div className="md:hidden text-xs text-slate-500 mt-0.5">
+                            {formatBytes(f.sizeBytes)} · {f.storageAccountName}
+                          </div>
+                        </td>
+                        <td className="hidden md:table-cell p-3 text-slate-500">{formatBytes(f.sizeBytes)}</td>
+                        <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{f.storageAccountName}</td>
+                        <td className="p-3 text-right">
+                          <div className="inline-flex flex-wrap justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void restore(f.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg border border-indigo-400/50 text-indigo-500 text-xs hover:bg-indigo-500/10"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" /> Try Restore
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPurgeTarget(f)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> Remove
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}

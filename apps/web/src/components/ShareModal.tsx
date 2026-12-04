@@ -167,16 +167,16 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
               </div>
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-slate-500">Public Share URL</label>
-                <div className="flex gap-2">
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
                     readOnly
                     value={shareUrl}
-                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono"
                   />
                   <button
                     type="button"
                     onClick={() => void copyText(shareUrl, 'link')}
-                    className="px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold inline-flex items-center gap-1"
+                    className="px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1 shrink-0"
                   >
                     {copiedType === 'link' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     {copiedType === 'link' ? 'Copied' : 'Copy'}
@@ -187,16 +187,16 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
                 <label className="text-xs font-semibold text-slate-500 flex items-center gap-1">
                   <Code2 className="w-3.5 h-3.5" /> Embed Code
                 </label>
-                <div className="flex gap-2">
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
                     readOnly
                     value={embedHtml}
-                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono"
                   />
                   <button
                     type="button"
                     onClick={() => void copyText(embedHtml, 'embed')}
-                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold shrink-0"
                   >
                     {copiedType === 'embed' ? 'Copied' : 'Copy'}
                   </button>

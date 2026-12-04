@@ -159,33 +159,33 @@ export function SharedPage() {
           </p>
         </div>
 
-        <div className="flex p-1 rounded-xl glass-panel text-xs font-semibold">
+        <div className="w-full sm:w-auto flex overflow-x-auto max-w-full p-1 rounded-xl glass-panel text-xs font-semibold">
           <button
             type="button"
             onClick={() => setTab('with_me')}
-            className={`px-3 py-2 rounded-lg flex items-center gap-1.5 ${
+            className={`flex-1 sm:flex-initial justify-center whitespace-nowrap px-2.5 sm:px-3 py-2 rounded-lg flex items-center gap-1.5 ${
               tab === 'with_me' ? 'bg-indigo-600 text-white' : 'text-slate-500'
             }`}
           >
-            <FolderOpen className="w-3.5 h-3.5" /> Shared with Me ({sharedWithMe.length})
+            <FolderOpen className="w-3.5 h-3.5 shrink-0" /> Shared with Me ({sharedWithMe.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('links')}
-            className={`px-3 py-2 rounded-lg flex items-center gap-1.5 ${
+            className={`flex-1 sm:flex-initial justify-center whitespace-nowrap px-2.5 sm:px-3 py-2 rounded-lg flex items-center gap-1.5 ${
               tab === 'links' ? 'bg-indigo-600 text-white' : 'text-slate-500'
             }`}
           >
-            <Link2 className="w-3.5 h-3.5" /> Public Links ({shares.length})
+            <Link2 className="w-3.5 h-3.5 shrink-0" /> Public Links ({shares.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('invited')}
-            className={`px-3 py-2 rounded-lg flex items-center gap-1.5 ${
+            className={`flex-1 sm:flex-initial justify-center whitespace-nowrap px-2.5 sm:px-3 py-2 rounded-lg flex items-center gap-1.5 ${
               tab === 'invited' ? 'bg-indigo-600 text-white' : 'text-slate-500'
             }`}
           >
-            <Users className="w-3.5 h-3.5" /> Invited ({sharedByMe.length})
+            <Users className="w-3.5 h-3.5 shrink-0" /> Invited ({sharedByMe.length})
           </button>
         </div>
       </div>
@@ -198,9 +198,9 @@ export function SharedPage() {
 
       {newToken && (
         <div className="p-4 rounded-2xl glass-panel border border-emerald-500/40 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div>
+          <div className="min-w-0">
             <div className="font-bold text-emerald-500">New link generated — copy it now:</div>
-            <code className="font-mono">{`${window.location.origin}/s/${newToken.token}`}</code>
+            <code className="font-mono break-all">{`${window.location.origin}/s/${newToken.token}`}</code>
           </div>
           <button
             type="button"
@@ -278,12 +278,12 @@ export function SharedPage() {
                   </button>
                 ))}
                 {browseData.files.map((f) => (
-                  <div key={f.id} className="py-2.5 flex items-center justify-between gap-2 text-sm">
+                  <div key={f.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <FileIcon className="w-4 h-4 text-slate-400 shrink-0" />
                       <span className="truncate font-medium">{f.name}</span>
                     </div>
-                    <div className="flex items-center gap-3 shrink-0 text-xs">
+                    <div className="flex flex-wrap items-center gap-3 shrink-0 text-xs pl-6 sm:pl-0">
                       <span className="text-slate-500">{formatBytes(f.sizeBytes)}</span>
                       <button
                         type="button"
@@ -345,63 +345,70 @@ export function SharedPage() {
                 <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
                   <tr>
                     <th className="p-3">Item</th>
-                    <th className="p-3">Owner</th>
-                    <th className="p-3">Role</th>
+                    <th className="hidden md:table-cell p-3">Owner</th>
+                    <th className="hidden md:table-cell p-3">Role</th>
                     <th className="p-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
                   {sharedWithMe.map((item) => (
                     <tr key={item.id}>
-                      <td className="p-3 font-medium">
+                      <td className="p-3 font-medium min-w-0">
                         {item.targetType === 'folder' && item.folderId ? (
                           <button
                             type="button"
                             onClick={() => setBrowsingFolderId(item.folderId)}
-                            className="inline-flex items-center gap-2 text-indigo-500 hover:underline"
+                            className="inline-flex items-center gap-2 text-indigo-500 hover:underline text-left max-w-full"
                           >
-                            <Folder className="w-4 h-4" /> {item.targetName}
+                            <Folder className="w-4 h-4 shrink-0" />{' '}
+                            <span className="truncate max-w-[160px] sm:max-w-xs">{item.targetName}</span>
                           </button>
                         ) : (
-                          <span className="inline-flex items-center gap-2">
-                            <FileIcon className="w-4 h-4 text-slate-400" /> {item.targetName}
+                          <span className="inline-flex items-center gap-2 max-w-full">
+                            <FileIcon className="w-4 h-4 text-slate-400 shrink-0" />{' '}
+                            <span className="truncate max-w-[160px] sm:max-w-xs">{item.targetName}</span>
                           </span>
                         )}
+                        <div className="md:hidden text-xs text-slate-500 mt-0.5 truncate max-w-[200px]">
+                          {item.ownerEmail} · <span className="capitalize">{item.role}</span>
+                        </div>
                       </td>
-                      <td className="p-3 text-xs text-slate-500">{item.ownerEmail}</td>
-                      <td className="p-3 text-xs capitalize">{item.role}</td>
-                      <td className="p-3 text-right space-x-3 text-xs">
-                        {item.fileId && (
+                      <td className="hidden md:table-cell p-3 text-xs text-slate-500">{item.ownerEmail}</td>
+                      <td className="hidden md:table-cell p-3 text-xs capitalize">{item.role}</td>
+                      <td className="p-3 text-right text-xs">
+                        <div className="inline-flex flex-wrap justify-end gap-2.5">
+                          {item.fileId && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreview({
+                                  id: item.fileId!,
+                                  name: item.targetName,
+                                  mimeType: item.fileMimeType || 'application/octet-stream',
+                                  allowDownload: item.allowDownload,
+                                })
+                              }
+                              className="text-indigo-500 hover:underline"
+                            >
+                              View
+                            </button>
+                          )}
+                          {item.fileId && item.allowDownload && (
+                            <a
+                              href={`/api/files/${item.fileId}/content?download=1`}
+                              className="text-cyan-500 hover:underline"
+                            >
+                              Download
+                            </a>
+                          )}
                           <button
                             type="button"
-                            onClick={() =>
-                              setPreview({
-                                id: item.fileId!,
-                                name: item.targetName,
-                                mimeType: item.fileMimeType || 'application/octet-stream',
-                                allowDownload: item.allowDownload,
-                              })
-                            }
-                            className="text-indigo-500 hover:underline"
+                            onClick={() => void revokePermission(item.id)}
+                            className="text-rose-500 hover:underline"
                           >
-                            View
+                            Leave
                           </button>
-                        )}
-                        {item.fileId && item.allowDownload && (
-                          <a
-                            href={`/api/files/${item.fileId}/content?download=1`}
-                            className="text-cyan-500 hover:underline"
-                          >
-                            Download
-                          </a>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void revokePermission(item.id)}
-                          className="text-rose-500 hover:underline"
-                        >
-                          Leave
-                        </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -423,26 +430,34 @@ export function SharedPage() {
               <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
                 <tr>
                   <th className="p-3">Target</th>
-                  <th className="p-3">Token Prefix</th>
-                  <th className="p-3">Security</th>
-                  <th className="p-3">Status</th>
+                  <th className="hidden md:table-cell p-3">Token Prefix</th>
+                  <th className="hidden md:table-cell p-3">Security</th>
+                  <th className="hidden sm:table-cell p-3">Status</th>
                   <th className="p-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
                 {shares.map((s) => (
                   <tr key={s.id}>
-                    <td className="p-3 font-medium">
-                      {s.targetName}{' '}
-                      <span className="text-xs text-slate-400">({s.targetType})</span>
+                    <td className="p-3 font-medium min-w-0">
+                      <div className="break-words">
+                        {s.targetName}{' '}
+                        <span className="text-xs text-slate-400">({s.targetType})</span>
+                      </div>
+                      <div className="md:hidden text-xs text-slate-500 mt-0.5">
+                        <span className="font-mono">{s.tokenPrefix}...</span> ·{' '}
+                        {s.hasPassword ? 'Password' : 'Open'} ·{' '}
+                        {s.allowDownload ? 'Downloadable' : 'View only'}
+                        <span className="sm:hidden"> · {s.isActive ? 'Active' : 'Paused'}</span>
+                      </div>
                     </td>
-                    <td className="p-3 font-mono text-xs">{s.tokenPrefix}...</td>
-                    <td className="p-3 text-xs text-slate-500">
+                    <td className="hidden md:table-cell p-3 font-mono text-xs">{s.tokenPrefix}...</td>
+                    <td className="hidden md:table-cell p-3 text-xs text-slate-500">
                       {s.hasPassword ? 'Password' : 'Open'} ·{' '}
                       {s.allowDownload ? 'Downloadable' : 'View only'}
                       {s.expiresAt ? ` · Expires ${formatRelativeTime(s.expiresAt)}` : ''}
                     </td>
-                    <td className="p-3 text-xs">
+                    <td className="hidden sm:table-cell p-3 text-xs">
                       <span
                         className={`px-2 py-0.5 rounded-full ${
                           s.isActive
@@ -453,28 +468,30 @@ export function SharedPage() {
                         {s.isActive ? 'Active' : 'Paused'}
                       </span>
                     </td>
-                    <td className="p-3 text-right space-x-2 text-xs whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => void toggleShareActive(s)}
-                        className="text-slate-500 hover:underline"
-                      >
-                        {s.isActive ? 'Pause' : 'Resume'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void regenerateShare(s.id)}
-                        className="text-indigo-500 hover:underline inline-flex items-center gap-1"
-                      >
-                        <RefreshCw className="w-3 h-3" /> Regenerate
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void revokeShare(s.id)}
-                        className="text-rose-500 hover:underline"
-                      >
-                        Revoke
-                      </button>
+                    <td className="p-3 text-right text-xs">
+                      <div className="inline-flex flex-wrap justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void toggleShareActive(s)}
+                          className="text-slate-500 hover:underline"
+                        >
+                          {s.isActive ? 'Pause' : 'Resume'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void regenerateShare(s.id)}
+                          className="text-indigo-500 hover:underline inline-flex items-center gap-1"
+                        >
+                          <RefreshCw className="w-3 h-3" /> Regenerate
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void revokeShare(s.id)}
+                          className="text-rose-500 hover:underline"
+                        >
+                          Revoke
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -495,35 +512,42 @@ export function SharedPage() {
               <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
                 <tr>
                   <th className="p-3">Item</th>
-                  <th className="p-3">User</th>
-                  <th className="p-3">Role</th>
+                  <th className="hidden md:table-cell p-3">User</th>
+                  <th className="hidden md:table-cell p-3">Role</th>
                   <th className="p-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
                 {sharedByMe.map((row) => (
                   <tr key={row.id}>
-                    <td className="p-3 font-medium">
-                      {row.targetName}{' '}
-                      <span className="text-xs text-slate-400">({row.targetType})</span>
+                    <td className="p-3 font-medium min-w-0">
+                      <div className="break-words">
+                        {row.targetName}{' '}
+                        <span className="text-xs text-slate-400">({row.targetType})</span>
+                      </div>
+                      <div className="md:hidden text-xs text-slate-500 mt-0.5 truncate max-w-[200px]">
+                        {row.granteeEmail} · <span className="capitalize">{row.role}</span>
+                      </div>
                     </td>
-                    <td className="p-3 text-xs text-slate-500">{row.granteeEmail}</td>
-                    <td className="p-3 text-xs capitalize">{row.role}</td>
-                    <td className="p-3 text-right space-x-3 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => void toggleRole(row)}
-                        className="text-indigo-500 hover:underline"
-                      >
-                        Switch to {row.role === 'viewer' ? 'Editor' : 'Viewer'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void revokePermission(row.id)}
-                        className="text-rose-500 hover:underline"
-                      >
-                        Revoke
-                      </button>
+                    <td className="hidden md:table-cell p-3 text-xs text-slate-500">{row.granteeEmail}</td>
+                    <td className="hidden md:table-cell p-3 text-xs capitalize">{row.role}</td>
+                    <td className="p-3 text-right text-xs">
+                      <div className="inline-flex flex-wrap justify-end gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => void toggleRole(row)}
+                          className="text-indigo-500 hover:underline"
+                        >
+                          Switch to {row.role === 'viewer' ? 'Editor' : 'Viewer'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void revokePermission(row.id)}
+                          className="text-rose-500 hover:underline"
+                        >
+                          Revoke
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}

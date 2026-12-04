@@ -84,7 +84,7 @@ export function ApiKeysPage() {
           placeholder="Key name (e.g., CI Backups)"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          className="flex-1 min-w-[200px] px-3.5 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
+          className="w-full sm:flex-1 sm:min-w-[200px] px-3.5 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
         />
         <input
           type="number"
@@ -93,11 +93,11 @@ export function ApiKeysPage() {
           placeholder="Expiry (days)"
           value={expiresInDays}
           onChange={(e) => setExpiresInDays(e.target.value)}
-          className="w-32 px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
+          className="flex-1 sm:flex-none sm:w-32 px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
         />
         <button
           type="submit"
-          className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 text-white text-sm font-semibold shadow-lg shadow-indigo-500/25"
+          className="flex-1 sm:flex-none px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 text-white text-sm font-semibold shadow-lg shadow-indigo-500/25"
         >
           Generate Key
         </button>
@@ -105,7 +105,7 @@ export function ApiKeysPage() {
 
       {revealedKey && (
         <div className="p-4 rounded-2xl glass-panel border border-amber-400/50 space-y-2">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-sm font-bold text-amber-600 dark:text-amber-300">
               Copy your API key now — it will not be shown again:
             </span>
@@ -133,8 +133,8 @@ export function ApiKeysPage() {
           <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
             <tr>
               <th className="p-3">Name</th>
-              <th className="p-3">Prefix</th>
-              <th className="p-3">Last Used</th>
+              <th className="hidden sm:table-cell p-3">Prefix</th>
+              <th className="hidden sm:table-cell p-3">Last Used</th>
               <th className="p-3">Status</th>
               <th className="p-3 text-right">Action</th>
             </tr>
@@ -142,9 +142,14 @@ export function ApiKeysPage() {
           <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
             {keys.map((k) => (
               <tr key={k.id}>
-                <td className="p-3 font-medium">{k.name}</td>
-                <td className="p-3 font-mono text-xs">{k.keyPrefix}...</td>
-                <td className="p-3 text-xs text-slate-500">{formatRelativeTime(k.lastUsedAt)}</td>
+                <td className="p-3 font-medium">
+                  <div>{k.name}</div>
+                  <div className="sm:hidden text-xs text-slate-500 mt-0.5 font-mono">
+                    {k.keyPrefix}... · {formatRelativeTime(k.lastUsedAt)}
+                  </div>
+                </td>
+                <td className="hidden sm:table-cell p-3 font-mono text-xs">{k.keyPrefix}...</td>
+                <td className="hidden sm:table-cell p-3 text-xs text-slate-500">{formatRelativeTime(k.lastUsedAt)}</td>
                 <td className="p-3 text-xs">{k.revokedAt ? 'Revoked' : 'Active'}</td>
                 <td className="p-3 text-right">
                   {!k.revokedAt && (
@@ -164,7 +169,7 @@ export function ApiKeysPage() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="p-4 rounded-2xl bg-slate-900/95 text-slate-100 text-xs font-mono space-y-2.5 overflow-x-auto border border-slate-800">
+        <div className="min-w-0 p-4 rounded-2xl bg-slate-900/95 text-slate-100 text-xs font-mono space-y-2.5 overflow-x-auto border border-slate-800">
           <div className="text-cyan-400 font-sans font-bold text-sm">cURL Example</div>
           <pre>{`curl -X POST ${origin}/api/v1/uploads \\
   -H "Authorization: Bearer YOUR_API_KEY" \\
@@ -172,7 +177,7 @@ export function ApiKeysPage() {
   -F "file=@archive.zip"`}</pre>
         </div>
 
-        <div className="p-4 rounded-2xl bg-slate-900/95 text-slate-100 text-xs font-mono space-y-2.5 overflow-x-auto border border-slate-800">
+        <div className="min-w-0 p-4 rounded-2xl bg-slate-900/95 text-slate-100 text-xs font-mono space-y-2.5 overflow-x-auto border border-slate-800">
           <div className="text-indigo-400 font-sans font-bold text-sm">JavaScript Example</div>
           <pre>{`const form = new FormData();
 form.append("file", file);

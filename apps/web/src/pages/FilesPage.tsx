@@ -225,8 +225,8 @@ export function FilesPage() {
       )}
 
       {/* Header & Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 text-sm flex-wrap">
+      <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 text-sm flex-wrap min-w-0">
           <button
             type="button"
             onClick={() => {
@@ -239,14 +239,14 @@ export function FilesPage() {
           </button>
           {breadcrumbs.map((b) => (
             <React.Fragment key={b.id}>
-              <ChevronRight className="w-4 h-4 text-slate-400" />
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
               <button
                 type="button"
                 onClick={() => {
                   setCurrentFolderId(b.id);
                   setPage(1);
                 }}
-                className="font-semibold hover:text-indigo-500 transition-colors"
+                className="font-semibold hover:text-indigo-500 transition-colors truncate max-w-[180px] sm:max-w-none"
               >
                 {b.name}
               </button>
@@ -254,12 +254,12 @@ export function FilesPage() {
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="w-full sm:w-auto grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
           <select
             value={manualAccountId}
             onChange={(e) => setManualAccountId(e.target.value)}
             aria-label="Upload destination"
-            className="px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-xs font-medium"
+            className="col-span-2 sm:w-auto px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-xs font-medium"
           >
             <option value="">Auto-route (policy)</option>
             {accounts
@@ -274,7 +274,7 @@ export function FilesPage() {
           <button
             type="button"
             onClick={() => setCreateFolderOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl glass-panel text-sm font-semibold hover:border-indigo-400"
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl glass-panel text-sm font-semibold hover:border-indigo-400"
           >
             <FolderPlus className="w-4 h-4 text-indigo-500" />
             <span>New Folder</span>
@@ -299,7 +299,7 @@ export function FilesPage() {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-sm font-semibold shadow-lg shadow-indigo-500/25"
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-sm font-semibold shadow-lg shadow-indigo-500/25"
           >
             <Upload className="w-4 h-4" />
             <span>Upload</span>
@@ -308,8 +308,8 @@ export function FilesPage() {
       </div>
 
       {/* Search, Filters, Sort & View Toggle */}
-      <div className="flex flex-wrap items-center gap-2.5">
-        <div className="relative flex-1 min-w-[200px]">
+      <div className="flex flex-col lg:flex-row lg:flex-wrap lg:items-center gap-2.5">
+        <div className="relative w-full lg:flex-1 lg:min-w-[200px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5" />
           <input
             type="search"
@@ -320,74 +320,79 @@ export function FilesPage() {
           />
         </div>
 
-        <select
-          value={typeFilter}
-          onChange={(e) => {
-            setTypeFilter(e.target.value);
-            setPage(1);
-          }}
-          className="px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
-        >
-          <option value="">All types</option>
-          <option value="image">Images</option>
-          <option value="video">Videos</option>
-          <option value="pdf">PDF</option>
-          <option value="text">Text / CSV</option>
-        </select>
-
-        <select
-          value={accountFilter}
-          onChange={(e) => {
-            setAccountFilter(e.target.value);
-            setPage(1);
-          }}
-          className="px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
-        >
-          <option value="">All accounts</option>
-          {accounts.map((a) => (
-            <option key={a.id} value={a.id}>
-              {a.displayName}
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={`${sortBy}:${sortOrder}`}
-          onChange={(e) => {
-            const [s, o] = e.target.value.split(':');
-            setSortBy(s);
-            setSortOrder(o as 'asc' | 'desc');
-            setPage(1);
-          }}
-          className="px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
-        >
-          <option value="createdAt:desc">Newest first</option>
-          <option value="name:asc">Name (A–Z)</option>
-          <option value="size:desc">Largest first</option>
-          <option value="updatedAt:desc">Recently modified</option>
-        </select>
-
-        <div className="flex rounded-xl glass-panel p-0.5">
-          <button
-            type="button"
-            onClick={() => setViewMode('list')}
-            className={`p-2 rounded-lg transition-colors ${
-              viewMode === 'list' ? 'bg-indigo-600 text-white' : 'text-slate-500'
-            }`}
-            aria-label="List view"
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto">
+          <select
+            value={typeFilter}
+            onChange={(e) => {
+              setTypeFilter(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Filter by file type"
+            className="w-full sm:w-auto px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
           >
-            <List className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('grid')}
-            className={`p-2 rounded-lg transition-colors ${
-              viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-slate-500'
-            }`}
-            aria-label="Grid view"
+            <option value="">All types</option>
+            <option value="image">Images</option>
+            <option value="video">Videos</option>
+            <option value="pdf">PDF</option>
+            <option value="text">Text / CSV</option>
+          </select>
+
+          <select
+            value={accountFilter}
+            onChange={(e) => {
+              setAccountFilter(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Filter by Drive account"
+            className="w-full sm:w-auto px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
           >
-            <Grid className="w-4 h-4" />
-          </button>
+            <option value="">All accounts</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.displayName}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={`${sortBy}:${sortOrder}`}
+            onChange={(e) => {
+              const [s, o] = e.target.value.split(':');
+              setSortBy(s);
+              setSortOrder(o as 'asc' | 'desc');
+              setPage(1);
+            }}
+            aria-label="Sort files"
+            className="w-full sm:w-auto px-3 py-2 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"
+          >
+            <option value="createdAt:desc">Newest first</option>
+            <option value="name:asc">Name (A–Z)</option>
+            <option value="size:desc">Largest first</option>
+            <option value="updatedAt:desc">Recently modified</option>
+          </select>
+
+          <div className="flex justify-self-end sm:ml-auto rounded-xl glass-panel p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('list')}
+              className={`p-2 rounded-lg transition-colors ${
+                viewMode === 'list' ? 'bg-indigo-600 text-white' : 'text-slate-500'
+              }`}
+              aria-label="List view"
+            >
+              <List className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('grid')}
+              className={`p-2 rounded-lg transition-colors ${
+                viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'text-slate-500'
+              }`}
+              aria-label="Grid view"
+            >
+              <Grid className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -402,7 +407,7 @@ export function FilesPage() {
 
       {/* Bulk Toolbar */}
       {selectedIds.size > 0 && (
-        <div className="px-4 py-2.5 rounded-xl glass-panel border border-indigo-400/40 flex items-center justify-between text-sm">
+        <div className="px-4 py-2.5 rounded-xl glass-panel border border-indigo-400/40 flex flex-wrap items-center justify-between gap-2 text-sm">
           <span className="font-semibold">{selectedIds.size} selected</span>
           <div className="flex gap-3">
             <button
@@ -452,144 +457,152 @@ export function FilesPage() {
               <tr>
                 <th className="p-3 w-8"></th>
                 <th className="p-3">Name</th>
-                <th className="p-3">Size</th>
-                <th className="p-3">Drive Account</th>
-                <th className="p-3">Modified</th>
+                <th className="hidden md:table-cell p-3">Size</th>
+                <th className="hidden md:table-cell p-3">Drive Account</th>
+                <th className="hidden md:table-cell p-3">Modified</th>
                 <th className="p-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
               {folders.map((folder) => (
                 <tr key={folder.id} className="hover:bg-indigo-500/5">
-                  <td className="p-3" />
-                  <td className="p-3">
+                  <td className="p-2.5 sm:p-3" />
+                  <td className="p-2.5 sm:p-3 min-w-0">
                     <button
                       type="button"
                       onClick={() => {
                         setCurrentFolderId(folder.id);
                         setPage(1);
                       }}
-                      className="inline-flex items-center gap-2 font-semibold text-indigo-600 dark:text-cyan-400 hover:underline"
+                      className="inline-flex items-center gap-2 font-semibold text-indigo-600 dark:text-cyan-400 hover:underline text-left max-w-full"
                     >
-                      <Folder className="w-4 h-4" />
-                      <span>{folder.name}</span>
+                      <Folder className="w-4 h-4 shrink-0" />
+                      <span className="truncate max-w-[160px] sm:max-w-xs">{folder.name}</span>
                     </button>
+                    <div className="md:hidden text-xs text-slate-400 mt-0.5">Virtual folder</div>
                   </td>
-                  <td className="p-3 text-slate-400">—</td>
-                  <td className="p-3 text-slate-400">Virtual folder</td>
-                  <td className="p-3 text-slate-400">—</td>
-                  <td className="p-3 text-right space-x-1 whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setShareTarget({ type: 'folder', id: folder.id, name: folder.name })
-                      }
-                      className="p-1.5 text-slate-500 hover:text-indigo-500"
-                      title="Share folder"
-                    >
-                      <Share2 className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRenameTarget({ type: 'folder', id: folder.id, name: folder.name })
-                      }
-                      className="p-1.5 text-slate-500 hover:text-indigo-500"
-                      title="Rename folder"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDeleteTarget({ type: 'folder', id: folder.id, name: folder.name })
-                      }
-                      className="p-1.5 text-slate-500 hover:text-rose-500"
-                      title="Delete folder"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                  <td className="hidden md:table-cell p-3 text-slate-400">—</td>
+                  <td className="hidden md:table-cell p-3 text-slate-400">Virtual folder</td>
+                  <td className="hidden md:table-cell p-3 text-slate-400">—</td>
+                  <td className="p-2.5 sm:p-3 text-right">
+                    <div className="inline-flex flex-wrap justify-end gap-0.5 sm:gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setShareTarget({ type: 'folder', id: folder.id, name: folder.name })
+                        }
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-indigo-500"
+                        title="Share folder"
+                      >
+                        <Share2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRenameTarget({ type: 'folder', id: folder.id, name: folder.name })
+                        }
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-indigo-500"
+                        title="Rename folder"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDeleteTarget({ type: 'folder', id: folder.id, name: folder.name })
+                        }
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-rose-500"
+                        title="Delete folder"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
               {files.map((file) => (
                 <tr key={file.id} className="hover:bg-indigo-500/5">
-                  <td className="p-3">
+                  <td className="p-2.5 sm:p-3 align-top md:align-middle">
                     <input
                       type="checkbox"
                       checked={selectedIds.has(file.id)}
                       onChange={() => toggleSelect(file.id)}
-                      className="accent-indigo-600"
+                      className="accent-indigo-600 mt-1 md:mt-0"
                     />
                   </td>
-                  <td className="p-3 font-medium">
+                  <td className="p-2.5 sm:p-3 font-medium min-w-0">
                     <button
                       type="button"
                       onClick={() => setPreviewFile(file)}
-                      className="flex items-center gap-2 text-left hover:text-indigo-500 transition-colors"
+                      className="flex items-center gap-2 text-left hover:text-indigo-500 transition-colors max-w-full"
                     >
                       <FileIcon className="w-4 h-4 text-slate-400 shrink-0" />
-                      <span className="truncate max-w-xs">{file.name}</span>
+                      <span className="truncate max-w-[160px] sm:max-w-xs">{file.name}</span>
                     </button>
+                    <div className="md:hidden text-xs text-slate-500 mt-0.5 truncate max-w-[180px] sm:max-w-xs">
+                      {formatBytes(file.sizeBytes)} · {file.storageAccountName}
+                    </div>
                   </td>
-                  <td className="p-3 text-slate-500">{formatBytes(file.sizeBytes)}</td>
-                  <td className="p-3 text-slate-500 text-xs">{file.storageAccountName}</td>
-                  <td className="p-3 text-slate-500 text-xs">{formatRelativeTime(file.updatedAt)}</td>
-                  <td className="p-3 text-right space-x-1 whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => setPreviewFile(file)}
-                      className="p-1.5 text-slate-500 hover:text-indigo-500"
-                      title="View"
-                    >
-                      <Eye className="w-4 h-4" />
-                    </button>
-                    <a
-                      href={`/api/files/${file.id}/content?download=1`}
-                      className="inline-block p-1.5 text-slate-500 hover:text-cyan-500"
-                      title="Download"
-                    >
-                      <Download className="w-4 h-4" />
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => setShareTarget({ type: 'file', id: file.id, name: file.name })}
-                      className="p-1.5 text-slate-500 hover:text-indigo-500"
-                      title="Share"
-                    >
-                      <Share2 className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMoveDestFolderId(file.folderId || '');
-                        setMoveTargetIds([file.id]);
-                      }}
-                      className="p-1.5 text-slate-500 hover:text-indigo-500"
-                      title="Move"
-                    >
-                      <FolderInput className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRenameTarget({ type: 'file', id: file.id, name: file.name })
-                      }
-                      className="p-1.5 text-slate-500 hover:text-indigo-500"
-                      title="Rename"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDeleteTarget({ type: 'file', id: file.id, name: file.name })
-                      }
-                      className="p-1.5 text-slate-500 hover:text-rose-500"
-                      title="Move to Recycle Bin"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                  <td className="hidden md:table-cell p-3 text-slate-500">{formatBytes(file.sizeBytes)}</td>
+                  <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{file.storageAccountName}</td>
+                  <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{formatRelativeTime(file.updatedAt)}</td>
+                  <td className="p-2.5 sm:p-3 text-right">
+                    <div className="inline-flex flex-wrap justify-end gap-0.5 sm:gap-1 max-w-[130px] sm:max-w-none">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewFile(file)}
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-indigo-500"
+                        title="View"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      <a
+                        href={`/api/files/${file.id}/content?download=1`}
+                        className="inline-block p-2 sm:p-1.5 text-slate-500 hover:text-cyan-500"
+                        title="Download"
+                      >
+                        <Download className="w-4 h-4" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setShareTarget({ type: 'file', id: file.id, name: file.name })}
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-indigo-500"
+                        title="Share"
+                      >
+                        <Share2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoveDestFolderId(file.folderId || '');
+                          setMoveTargetIds([file.id]);
+                        }}
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-indigo-500"
+                        title="Move"
+                      >
+                        <FolderInput className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRenameTarget({ type: 'file', id: file.id, name: file.name })
+                        }
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-indigo-500"
+                        title="Rename"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDeleteTarget({ type: 'file', id: file.id, name: file.name })
+                        }
+                        className="p-2 sm:p-1.5 text-slate-500 hover:text-rose-500"
+                        title="Move to Recycle Bin"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -597,12 +610,12 @@ export function FilesPage() {
           </table>
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4">
           {folders.map((folder) => (
             <motion.div
               key={folder.id}
               whileHover={{ y: -4, scale: 1.02 }}
-              className="group relative p-4 rounded-2xl glass-panel hover:border-indigo-400/60 transition-colors space-y-3"
+              className="group relative min-w-0 p-3 sm:p-4 rounded-2xl glass-panel hover:border-indigo-400/60 transition-colors space-y-3"
             >
               <button
                 type="button"
@@ -612,18 +625,18 @@ export function FilesPage() {
                 }}
                 className="w-full text-left space-y-2"
               >
-                <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-indigo-500/20 to-cyan-500/20 border border-indigo-400/30 flex items-center justify-center group-hover:scale-105 transition-transform">
-                  <Folder className="w-6 h-6 text-indigo-500 dark:text-cyan-400" />
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-gradient-to-br from-indigo-500/20 to-cyan-500/20 border border-indigo-400/30 flex items-center justify-center group-hover:scale-105 transition-transform">
+                  <Folder className="w-5 h-5 sm:w-6 sm:h-6 text-indigo-500 dark:text-cyan-400" />
                 </div>
                 <div className="font-semibold text-sm truncate">{folder.name}</div>
               </button>
-              <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-slate-200/40 dark:border-slate-800/60">
+              <div className="flex items-center justify-end gap-1 pt-1 border-t border-slate-200/40 dark:border-slate-800/60">
                 <button
                   type="button"
                   onClick={() =>
                     setShareTarget({ type: 'folder', id: folder.id, name: folder.name })
                   }
-                  className="p-1 text-slate-400 hover:text-indigo-500"
+                  className="p-1.5 sm:p-1 text-slate-400 hover:text-indigo-500"
                   title="Share"
                 >
                   <Share2 className="w-3.5 h-3.5" />
@@ -633,7 +646,7 @@ export function FilesPage() {
                   onClick={() =>
                     setRenameTarget({ type: 'folder', id: folder.id, name: folder.name })
                   }
-                  className="p-1 text-slate-400 hover:text-indigo-500"
+                  className="p-1.5 sm:p-1 text-slate-400 hover:text-indigo-500"
                   title="Rename"
                 >
                   <Pencil className="w-3.5 h-3.5" />
@@ -643,7 +656,7 @@ export function FilesPage() {
                   onClick={() =>
                     setDeleteTarget({ type: 'folder', id: folder.id, name: folder.name })
                   }
-                  className="p-1 text-slate-400 hover:text-rose-500"
+                  className="p-1.5 sm:p-1 text-slate-400 hover:text-rose-500"
                   title="Delete"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -656,18 +669,24 @@ export function FilesPage() {
             <motion.div
               key={file.id}
               whileHover={{ y: -4, scale: 1.02 }}
-              className="p-4 rounded-2xl glass-panel hover:border-cyan-400/60 transition-colors flex flex-col justify-between space-y-2.5"
+              className="min-w-0 p-3 sm:p-4 rounded-2xl glass-panel hover:border-cyan-400/60 transition-colors flex flex-col justify-between space-y-2.5"
             >
-              <div className="space-y-2">
-                <div className="flex items-start justify-between">
-                  <div className="w-10 h-10 rounded-xl bg-slate-500/10 flex items-center justify-center">
+              <div className="space-y-2 min-w-0">
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewFile(file)}
+                    className="w-10 h-10 rounded-xl bg-slate-500/10 flex items-center justify-center hover:bg-indigo-500/15 transition-colors"
+                    aria-label={`Preview ${file.name}`}
+                  >
                     <FileIcon className="w-5 h-5 text-indigo-400" />
-                  </div>
+                  </button>
                   <input
                     type="checkbox"
                     checked={selectedIds.has(file.id)}
                     onChange={() => toggleSelect(file.id)}
-                    className="accent-indigo-600"
+                    aria-label={`Select ${file.name}`}
+                    className="accent-indigo-600 w-4 h-4 mt-1"
                   />
                 </div>
                 <button
@@ -684,18 +703,18 @@ export function FilesPage() {
               </div>
 
               <div className="flex items-center justify-between pt-2 border-t border-slate-200/40 dark:border-slate-800/60">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-0.5 sm:gap-1">
                   <button
                     type="button"
                     onClick={() => setPreviewFile(file)}
-                    className="p-1 text-slate-500 hover:text-indigo-500"
+                    className="p-1.5 sm:p-1 text-slate-500 hover:text-indigo-500"
                     title="View"
                   >
                     <Eye className="w-3.5 h-3.5" />
                   </button>
                   <a
                     href={`/api/files/${file.id}/content?download=1`}
-                    className="p-1 text-slate-500 hover:text-cyan-500"
+                    className="p-1.5 sm:p-1 text-slate-500 hover:text-cyan-500"
                     title="Download"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -703,17 +722,17 @@ export function FilesPage() {
                   <button
                     type="button"
                     onClick={() => setShareTarget({ type: 'file', id: file.id, name: file.name })}
-                    className="p-1 text-slate-500 hover:text-indigo-500"
+                    className="p-1.5 sm:p-1 text-slate-500 hover:text-indigo-500"
                     title="Share"
                   >
                     <Share2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-0.5 sm:gap-1">
                   <button
                     type="button"
                     onClick={() => setRenameTarget({ type: 'file', id: file.id, name: file.name })}
-                    className="p-1 text-slate-500 hover:text-indigo-500"
+                    className="p-1.5 sm:p-1 text-slate-500 hover:text-indigo-500"
                     title="Rename"
                   >
                     <Pencil className="w-3.5 h-3.5" />
@@ -721,7 +740,7 @@ export function FilesPage() {
                   <button
                     type="button"
                     onClick={() => setDeleteTarget({ type: 'file', id: file.id, name: file.name })}
-                    className="p-1 text-slate-500 hover:text-rose-500"
+                    className="p-1.5 sm:p-1 text-slate-500 hover:text-rose-500"
                     title="Move to Recycle Bin"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -735,7 +754,7 @@ export function FilesPage() {
 
       {/* Server-side Pagination */}
       {totalPages > 1 && (
-        <div className="flex items-center justify-between text-xs text-slate-500 pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 pt-2">
           <span>
             Showing page {page} of {totalPages} ({totalFiles} files)
           </span>

@@ -11,7 +11,7 @@ export function PrivacyPage() {
       </div>
 
       <main className="relative z-10 max-w-3xl mx-auto space-y-6">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <Link
             to="/login"
             className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400"
@@ -61,7 +61,7 @@ export function PrivacyPage() {
               <li>
                 <strong>Google Drive Data (Limited Scope):</strong> When you connect a Google Drive
                 account, AkaiDrive requests only the{' '}
-                <code className="font-mono text-xs">
+                <code className="font-mono text-xs break-all">
                   https://www.googleapis.com/auth/drive.file
                 </code>{' '}
                 scope. This grants access solely to files and folders created or opened through
