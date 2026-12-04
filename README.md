@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://cloudex.eu.cc/logo.png" alt="AkaiDrive Logo" width="510" height="510" />
+  <img src="https://cloudex.eu.cc/logo.png" alt="AkaiDrive Logo" width="410" height="410" />
   <h1>AkaiDrive</h1>
   <p>
     <strong>Unified Cloud Storage Mesh &mdash; Multiple Google Drives, One Intelligent Core</strong>
