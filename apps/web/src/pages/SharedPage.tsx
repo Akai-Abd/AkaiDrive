@@ -159,33 +159,33 @@ export function SharedPage() {
           </p>
         </div>
 
-        <div className="w-full sm:w-auto flex overflow-x-auto max-w-full p-1 rounded-xl glass-panel text-xs font-semibold">
+        <div className="w-full sm:w-auto grid grid-cols-3 sm:flex gap-1 p-1 rounded-xl glass-panel text-[11px] sm:text-xs font-semibold">
           <button
             type="button"
             onClick={() => setTab('with_me')}
-            className={`flex-1 sm:flex-initial justify-center whitespace-nowrap px-2.5 sm:px-3 py-2 rounded-lg flex items-center gap-1.5 ${
+            className={`justify-center text-center leading-tight px-1.5 sm:px-3 py-2 rounded-lg flex items-center gap-1 sm:gap-1.5 ${
               tab === 'with_me' ? 'bg-indigo-600 text-white' : 'text-slate-500'
             }`}
           >
-            <FolderOpen className="w-3.5 h-3.5 shrink-0" /> Shared with Me ({sharedWithMe.length})
+            <FolderOpen className="w-3.5 h-3.5 shrink-0 hidden sm:inline" /> Shared with Me ({sharedWithMe.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('links')}
-            className={`flex-1 sm:flex-initial justify-center whitespace-nowrap px-2.5 sm:px-3 py-2 rounded-lg flex items-center gap-1.5 ${
+            className={`justify-center text-center leading-tight px-1.5 sm:px-3 py-2 rounded-lg flex items-center gap-1 sm:gap-1.5 ${
               tab === 'links' ? 'bg-indigo-600 text-white' : 'text-slate-500'
             }`}
           >
-            <Link2 className="w-3.5 h-3.5 shrink-0" /> Public Links ({shares.length})
+            <Link2 className="w-3.5 h-3.5 shrink-0 hidden sm:inline" /> Public Links ({shares.length})
           </button>
           <button
             type="button"
             onClick={() => setTab('invited')}
-            className={`flex-1 sm:flex-initial justify-center whitespace-nowrap px-2.5 sm:px-3 py-2 rounded-lg flex items-center gap-1.5 ${
+            className={`justify-center text-center leading-tight px-1.5 sm:px-3 py-2 rounded-lg flex items-center gap-1 sm:gap-1.5 ${
               tab === 'invited' ? 'bg-indigo-600 text-white' : 'text-slate-500'
             }`}
           >
-            <Users className="w-3.5 h-3.5 shrink-0" /> Invited ({sharedByMe.length})
+            <Users className="w-3.5 h-3.5 shrink-0 hidden sm:inline" /> Invited ({sharedByMe.length})
           </button>
         </div>
       </div>
