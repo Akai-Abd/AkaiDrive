@@ -1,0 +1,35 @@
+{
+  "name": "@akaidrive/web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "tsc -p tsconfig.json && cf build",
+    "deploy": "cf deploy",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "cf:types": "cf workers types"
+  },
+  "dependencies": {
+    "@akaidrive/shared": "*",
+    "@react-three/fiber": "^8.18.0",
+    "framer-motion": "^14.14.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^7.1.0",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0-rc.9",
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/react": "^18.3.17",
+    "@types/react-dom": "^18.3.5",
+    "@types/three": "^0.187.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "cf": "^1.0.0-rc.7",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.2",
+    "vite": "^7.3.1"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "akaidrive",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=@akaidrive/web run dev",
+    "build": "npm --workspace=@akaidrive/shared run build && npm --workspace=@akaidrive/web run build",
+    "deploy": "npm --workspace=@akaidrive/shared run build && npm --workspace=@akaidrive/web run deploy",
+    "typecheck": "npm --workspace=@akaidrive/shared run typecheck && npm --workspace=@akaidrive/api run typecheck && npm --workspace=@akaidrive/web run typecheck",
+    "test": "npm --workspace=@akaidrive/api run test",
+    "cf:types": "npm --workspace=@akaidrive/web run cf:types",
+    "db:generate": "npm --workspace=@akaidrive/api run db:generate",
+    "db:migrate:local": "cd apps/web && npx cf d1 migrations apply 11111111-1111-4111-8111-111111111111 --local --dir ../api/drizzle",
+    "db:migrate:remote": "cd apps/web && npx cf d1 migrations apply --dir ../api/drizzle"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0-rc.9",
+    "cf": "^1.0.0-rc.7",
+    "vite": "^7.3.1"
+  }
+}

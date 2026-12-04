@@ -1,0 +1,618 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetEnvCacheForTest } from '../config/env.js';
+
+const mockDbState = vi.hoisted(() => ({
+  sessionRow: {
+    userId: '11111111-1111-4111-8111-111111111111',
+    name: 'Tester',
+    email: 'tester@example.com',
+    role: 'user' as 'admin' | 'user',
+    driveAccessStatus: 'none' as 'none' | 'pending' | 'approved' | 'rejected',
+    driveAccessEmail: null as string | null,
+    driveAccessRequestedAt: null as Date | null,
+    driveAccessReviewedAt: null as Date | null,
+    routingPolicy: 'most_available' as const,
+    minFreeReserveBytes: 0,
+    emailVerifiedAt: new Date(),
+  } as Record<string, unknown> | null,
+  selectQueue: [] as Array<unknown[]>,
+  shareRow: null as Record<string, unknown> | null,
+  deletedUsers: [{ id: '22222222-2222-4222-8222-222222222222', email: 'victim@example.com' }] as Array<
+    Record<string, unknown>
+  >,
+  updatedUsers: [
+    {
+      id: '22222222-2222-4222-8222-222222222222',
+      email: 'user@example.com',
+      name: 'User',
+      driveAccessStatus: 'approved',
+      driveAccessEmail: 'user.drive@gmail.com',
+      driveAccessReviewedAt: new Date(),
+    },
+  ] as Array<Record<string, unknown>>,
+}));
+
+vi.mock('../db/index.js', () => {
+  const makeChain = (rows: unknown[]) => {
+    const chain: Record<string, unknown> = {
+      from: vi.fn(() => chain),
+      innerJoin: vi.fn(() => chain),
+      leftJoin: vi.fn(() => chain),
+      where: vi.fn(() => chain),
+      orderBy: vi.fn(() => chain),
+      limit: vi.fn(async () => rows),
+      then: (resolve: (v: unknown[]) => void) => Promise.resolve(rows).then(resolve),
+    };
+    return chain;
+  };
+
+  const db = {
+    select: vi.fn(() => {
+      if (mockDbState.selectQueue.length > 0) {
+        return makeChain(mockDbState.selectQueue.shift()!);
+      }
+      if (mockDbState.shareRow !== null) {
+        return makeChain([mockDbState.shareRow]);
+      }
+      return makeChain(mockDbState.sessionRow ? [mockDbState.sessionRow] : []);
+    }),
+    update: vi.fn((_table?: unknown) => ({
+      set: vi.fn((vals: Record<string, unknown>) => ({
+        where: vi.fn(() => ({
+          returning: vi.fn(async () =>
+            mockDbState.updatedUsers.map((u) => ({ ...u, ...vals })),
+          ),
+          then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+        })),
+      })),
+    })),
+    insert: vi.fn(() => ({
+      values: vi.fn((vals: Record<string, unknown>) => ({
+        returning: vi.fn(async () => [
+          {
+            id: '55555555-5555-4555-8555-555555555555',
+            name: vals.name ?? 'User',
+            email: vals.email ?? 'newuser@example.com',
+            role: 'user',
+            emailVerifiedAt: vals.emailVerifiedAt ?? null,
+            routingPolicy: 'most_available',
+            minFreeReserveBytes: 0,
+          },
+        ]),
+        then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+      })),
+    })),
+    delete: vi.fn(() => ({
+      where: vi.fn(() => ({
+        returning: vi.fn(async () => mockDbState.deletedUsers),
+        then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+      })),
+    })),
+    batch: vi.fn(async (queries: Promise<unknown>[]) => Promise.all(queries)),
+  };
+
+  return {
+    getDb: () => db,
+    ensureOldestAdmin: vi.fn(async () => undefined),
+  };
+});
+
+vi.mock('../lib/activity.js', () => ({
+  recordActivity: vi.fn(async () => undefined),
+}));
+
+import { getPreviewKind, resolvePreviewMime } from '@akaidrive/shared';
+import { buildApp } from '../app.js';
+import { encryptSecret, hashPassword } from '../lib/crypto.js';
+import { escapeIlike, isValidUuid } from '../lib/validation.js';
+import { GoogleDriveAdapter } from '../providers/google-drive.js';
+import { signShareUnlockCookie, verifyShareUnlockCookie } from '../services/sharing.js';
+import type { AppHono } from '../types/hono.js';
+
+async function injectReq(
+  app: AppHono,
+  opts: {
+    method: string;
+    url: string;
+    headers?: Record<string, string>;
+    cookies?: Record<string, string>;
+    payload?: unknown;
+  },
+) {
+  const headers = new Headers(opts.headers);
+  if (opts.cookies) {
+    const cookieStr = Object.entries(opts.cookies)
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+    headers.set('cookie', cookieStr);
+  }
+  let body: string | undefined;
+  if (opts.payload !== undefined) {
+    body = JSON.stringify(opts.payload);
+    if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+  }
+  const res = await app.request(opts.url, { method: opts.method, headers, body });
+  const setCookies =
+    typeof (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+      ? (res.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+      : [];
+  const text = await res.text();
+  return {
+    statusCode: res.status,
+    headers: Object.fromEntries(res.headers.entries()),
+    cookies: setCookies.map((raw) => ({ name: raw.split('=')[0] })),
+    json: () => JSON.parse(text),
+  };
+}
+
+describe('Validation, Drive retry, and Sharing integration', () => {
+  beforeAll(() => {
+    process.env.NODE_ENV = 'test';
+    process.env.SESSION_SECRET = 'test-session-secret-123456';
+    process.env.ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    process.env.APP_URL = 'http://localhost:5173';
+    process.env.API_URL = 'http://localhost:3000';
+    resetEnvCacheForTest();
+  });
+
+  beforeEach(() => {
+    mockDbState.sessionRow = {
+      userId: '11111111-1111-4111-8111-111111111111',
+      name: 'Tester',
+      email: 'tester@example.com',
+      role: 'user',
+      driveAccessStatus: 'none',
+      driveAccessEmail: null,
+      driveAccessRequestedAt: null,
+      driveAccessReviewedAt: null,
+      routingPolicy: 'most_available',
+      minFreeReserveBytes: 0,
+      emailVerifiedAt: new Date(),
+    };
+    mockDbState.selectQueue = [];
+    mockDbState.shareRow = null;
+    mockDbState.deletedUsers = [{ id: '22222222-2222-4222-8222-222222222222', email: 'victim@example.com' }];
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('should validate UUIDs and escape SQL LIKE wildcards', () => {
+    expect(isValidUuid('11111111-1111-4111-8111-111111111111')).toBe(true);
+    expect(isValidUuid('not-a-uuid')).toBe(false);
+    expect(escapeIlike('100%_test\\file')).toBe('100\\%\\_test\\\\file');
+  });
+
+  it('should verify share unlock cookies and invalidate them if password hash changes', async () => {
+    const cookie = await signShareUnlockCookie('share-1', 'pbkdf2:50000:salt:hashA');
+    expect(await verifyShareUnlockCookie(cookie, 'share-1', 'pbkdf2:50000:salt:hashA')).toBe(true);
+    expect(await verifyShareUnlockCookie(cookie, 'share-1', 'pbkdf2:50000:salt:hashB')).toBe(false);
+    expect(await verifyShareUnlockCookie(`${cookie}x`, 'share-1', 'pbkdf2:50000:salt:hashA')).toBe(false);
+  });
+
+  it('should support unknown totalBytes in Drive uploadChunk and retry transient 503 errors', async () => {
+    let calls = 0;
+    const seenRanges: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        calls += 1;
+        const headers = init?.headers as Record<string, string>;
+        if (headers['Content-Range']) seenRanges.push(headers['Content-Range']);
+        if (calls === 1) {
+          return new Response('temp outage', { status: 503 });
+        }
+        if (calls === 2) {
+          return new Response(null, { status: 308 });
+        }
+        return new Response(
+          JSON.stringify({ id: 'drv-1', name: 'x.bin', mimeType: 'application/octet-stream', size: '8' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    const adapter = new GoogleDriveAdapter(
+      'acc-1',
+      { accessToken: 'tok', refreshToken: 'ref', expiresAt: Date.now() + 300_000 },
+      null,
+    );
+
+    await adapter.uploadChunk({
+      providerUploadId: 'https://drive.example/upload',
+      partNumber: 1,
+      startByte: 0,
+      totalBytes: null,
+      chunk: new Uint8Array(5),
+      isFinal: false,
+    });
+
+    const finalRes = await adapter.uploadChunk({
+      providerUploadId: 'https://drive.example/upload',
+      partNumber: 2,
+      startByte: 5,
+      totalBytes: null,
+      chunk: new Uint8Array(3),
+      isFinal: true,
+    });
+
+    expect(calls).toBe(3);
+    expect(seenRanges).toEqual(['bytes 0-4/*', 'bytes 0-4/*', 'bytes 5-7/8']);
+    expect(finalRes.completedProviderFile?.providerFileId).toBe('drv-1');
+  });
+
+  it('should reject invalid UUIDs with 400 and reject bulk move to unowned folder with 404', async () => {
+    const app = buildApp();
+    mockDbState.selectQueue = [[mockDbState.sessionRow!]];
+    const badIdRes = await injectReq(app, {
+      method: 'GET',
+      url: '/api/files/not-a-uuid/content',
+      cookies: { akd_session: 'session-token' },
+    });
+    expect(badIdRes.statusCode).toBe(400);
+
+    mockDbState.selectQueue = [
+      [mockDbState.sessionRow!],
+      [{ id: '22222222-2222-4222-8222-222222222222' }],
+      [],
+    ];
+
+    const bulkMoveRes = await injectReq(app, {
+      method: 'POST',
+      url: '/api/files/bulk',
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+      payload: {
+        action: 'move',
+        fileIds: ['22222222-2222-4222-8222-222222222222'],
+        folderId: '33333333-3333-4333-8333-333333333333',
+      },
+    });
+    expect(bulkMoveRes.statusCode).toBe(404);
+  });
+
+  it('should enforce password lock and download restrictions on public share routes', async () => {
+    mockDbState.sessionRow = null;
+    const pwHash = await hashPassword('secret1234');
+    mockDbState.shareRow = {
+      id: '44444444-4444-4444-8444-444444444444',
+      ownerId: '11111111-1111-4111-8111-111111111111',
+      fileId: '22222222-2222-4222-8222-222222222222',
+      folderId: null,
+      passwordHash: pwHash,
+      allowDownload: false,
+      expiresAt: null,
+      isActive: true,
+    };
+
+    const app = buildApp();
+
+    const lockedRes = await injectReq(app, {
+      method: 'GET',
+      url: '/api/public/shares/akd_sh_testtoken',
+    });
+    expect(lockedRes.statusCode).toBe(200);
+    expect(lockedRes.json().data.locked).toBe(true);
+
+    const wrongPwRes = await injectReq(app, {
+      method: 'POST',
+      url: '/api/public/shares/akd_sh_testtoken/unlock',
+      payload: { password: 'wrong' },
+    });
+    expect(wrongPwRes.statusCode).toBe(403);
+
+    const unlockRes = await injectReq(app, {
+      method: 'POST',
+      url: '/api/public/shares/akd_sh_testtoken/unlock',
+      payload: { password: 'secret1234' },
+    });
+    expect(unlockRes.statusCode).toBe(200);
+    expect(unlockRes.cookies.some((c) => c.name === 'akd_share_44444444-4444-4444-8444-444444444444')).toBe(
+      true,
+    );
+  });
+
+  it('should untrash Google Drive files via setTrashed(false) and preserve trashed flag in listChanges', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/changes?')) {
+        return new Response(
+          JSON.stringify({
+            newStartPageToken: 'tok-2',
+            changes: [
+              {
+                fileId: 'drv-binned',
+                removed: false,
+                file: {
+                  id: 'drv-binned',
+                  name: 'binned.txt',
+                  mimeType: 'text/plain',
+                  size: '10',
+                  trashed: true,
+                  parents: ['root-1'],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ id: 'root-1', trashed: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const adapter = new GoogleDriveAdapter(
+      'acc-1',
+      { accessToken: 'tok', refreshToken: 'ref', expiresAt: Date.now() + 300_000 },
+      'root-1',
+    );
+
+    const { changes } = await adapter.listChanges('tok-1');
+    expect(changes).toHaveLength(1);
+    expect(changes[0].removed).toBe(false);
+    expect(changes[0].file?.trashed).toBe(true);
+
+    await adapter.setTrashed('drv-binned', false);
+    const patchCall = fetchMock.mock.calls.find((c) => c[1]?.method === 'PATCH');
+    expect(patchCall?.[0]).toContain('/files/drv-binned');
+    expect(patchCall?.[1]?.body).toBe(JSON.stringify({ trashed: false }));
+
+    await adapter.setTrashed('drv-binned', true);
+    const trashCall = fetchMock.mock.calls.filter((c) => c[1]?.method === 'PATCH')[1];
+    expect(trashCall?.[0]).toContain('/files/drv-binned');
+    expect(trashCall?.[1]?.body).toBe(JSON.stringify({ trashed: true }));
+  });
+
+  it('should resolve preview kinds from filename extensions when mimeType is generic', () => {
+    expect(getPreviewKind('application/octet-stream', 'clip.mp4')).toBe('video');
+    expect(resolvePreviewMime('application/octet-stream', 'clip.mp4')).toBe('video/mp4');
+    expect(getPreviewKind('application/octet-stream', 'notes.md')).toBe('text');
+    expect(getPreviewKind('application/octet-stream', 'song.mp3')).toBe('audio');
+    expect(getPreviewKind('application/pdf', 'doc.pdf')).toBe('pdf');
+    expect(
+      getPreviewKind('application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'report.docx'),
+    ).toBe('other');
+  });
+
+  it('should clear activity log and support bulk permanent delete', async () => {
+    const app = buildApp();
+    mockDbState.selectQueue = [[mockDbState.sessionRow!]];
+    const clearRes = await injectReq(app, {
+      method: 'DELETE',
+      url: '/api/activities',
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+    });
+    expect(clearRes.statusCode).toBe(200);
+    expect(clearRes.json().data.cleared).toBe(true);
+
+    mockDbState.selectQueue = [
+      [mockDbState.sessionRow!],
+      [
+        {
+          id: '22222222-2222-4222-8222-222222222222',
+          storageAccountId: '33333333-3333-4333-8333-333333333333',
+          providerFileId: 'drv-1',
+        },
+      ],
+      [{ id: '33333333-3333-4333-8333-333333333333', provider: 'google_drive', status: 'disconnected' }],
+    ];
+    const bulkDelRes = await injectReq(app, {
+      method: 'POST',
+      url: '/api/files/bulk',
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+      payload: {
+        action: 'permanent_delete',
+        fileIds: ['22222222-2222-4222-8222-222222222222'],
+      },
+    });
+    expect(bulkDelRes.statusCode).toBe(200);
+    expect(bulkDelRes.json().data.affected).toBe(1);
+  });
+
+  it('should require email verification without auto-login when email_verification_required is enabled', async () => {
+    mockDbState.sessionRow = null;
+    mockDbState.selectQueue = [
+      [],
+      [{ key: 'email_verification_required', valueEncrypted: 'true', isSecret: false }],
+      [
+        {
+          id: '55555555-5555-4555-8555-555555555555',
+          name: 'New User',
+          email: 'newuser@example.com',
+          role: 'user',
+          emailVerifiedAt: null,
+          routingPolicy: 'most_available',
+          minFreeReserveBytes: 0,
+        },
+      ],
+    ];
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'POST',
+      url: '/api/auth/register',
+      payload: {
+        name: 'New User',
+        email: 'newuser@example.com',
+        password: 'Password123!',
+        passwordConfirmation: 'Password123!',
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().data.verificationRequired).toBe(true);
+    expect(res.json().data.user.emailVerified).toBe(false);
+    expect(res.cookies.some((c) => c.name === 'akd_session')).toBe(false);
+  });
+
+  it('should allow admin to remove another user but block self-removal and non-admins', async () => {
+    const app = buildApp();
+    const targetId = '22222222-2222-4222-8222-222222222222';
+
+    const forbiddenRes = await injectReq(app, {
+      method: 'DELETE',
+      url: `/api/admin/users/${targetId}`,
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+    });
+    expect(forbiddenRes.statusCode).toBe(403);
+
+    mockDbState.sessionRow = { ...mockDbState.sessionRow!, role: 'admin' };
+    const selfRes = await injectReq(app, {
+      method: 'DELETE',
+      url: `/api/admin/users/${mockDbState.sessionRow.userId}`,
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+    });
+    expect(selfRes.statusCode).toBe(400);
+
+    const okRes = await injectReq(app, {
+      method: 'DELETE',
+      url: `/api/admin/users/${targetId}`,
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json().data).toEqual({ removed: true, id: targetId });
+
+    mockDbState.deletedUsers = [];
+    const missingRes = await injectReq(app, {
+      method: 'DELETE',
+      url: `/api/admin/users/${targetId}`,
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+    });
+    expect(missingRes.statusCode).toBe(404);
+  });
+
+  it('should enforce Drive access request and admin approval before connecting Google Drive', async () => {
+    const app = buildApp();
+    const targetId = '22222222-2222-4222-8222-222222222222';
+
+    const blockedRes = await injectReq(app, {
+      method: 'GET',
+      url: '/api/auth/google/start?mode=connect_drive',
+      cookies: { akd_session: 'session-token' },
+    });
+    expect(blockedRes.statusCode).toBe(302);
+    expect(blockedRes.headers.location).toContain('/storage?error=');
+    expect(blockedRes.headers.location).toContain('Admin%20approval%20is%20required');
+
+    const reqRes = await injectReq(app, {
+      method: 'POST',
+      url: '/api/storage-accounts/request-access',
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+      payload: { email: 'MyDrive@Gmail.com' },
+    });
+    expect(reqRes.statusCode).toBe(200);
+    expect(reqRes.json().data.driveAccessStatus).toBe('pending');
+    expect(reqRes.json().data.driveAccessEmail).toBe('mydrive@gmail.com');
+
+    const nonAdminApprove = await injectReq(app, {
+      method: 'PATCH',
+      url: `/api/admin/users/${targetId}/drive-access`,
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+      payload: { status: 'approved' },
+    });
+    expect(nonAdminApprove.statusCode).toBe(403);
+
+    mockDbState.sessionRow = { ...mockDbState.sessionRow!, role: 'admin' };
+    const approveRes = await injectReq(app, {
+      method: 'PATCH',
+      url: `/api/admin/users/${targetId}/drive-access`,
+      cookies: { akd_session: 'session-token' },
+      headers: { origin: 'http://localhost:5173' },
+      payload: { status: 'approved' },
+    });
+    expect(approveRes.statusCode).toBe(200);
+    expect(approveRes.json().data.driveAccessStatus).toBe('approved');
+
+    mockDbState.sessionRow = {
+      ...mockDbState.sessionRow!,
+      role: 'user',
+      driveAccessStatus: 'approved',
+    };
+    const approvedStart = await injectReq(app, {
+      method: 'GET',
+      url: '/api/auth/google/start?mode=connect_drive',
+      cookies: { akd_session: 'session-token' },
+    });
+    expect(approvedStart.statusCode).toBe(302);
+    expect(approvedStart.headers.location).not.toContain('Admin%20approval%20is%20required');
+  });
+
+  it('should require email confirmation on Google registration when email_verification_required is enabled', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'gid';
+    process.env.GOOGLE_CLIENT_SECRET = 'gsec';
+    resetEnvCacheForTest();
+    mockDbState.sessionRow = null;
+    mockDbState.selectQueue = [
+      [],
+      [],
+      [],
+      [],
+      [],
+      [{ key: 'email_verification_required', valueEncrypted: 'true', isSecret: false }],
+      [
+        {
+          id: '55555555-5555-4555-8555-555555555555',
+          name: 'Google User',
+          email: 'googleuser@gmail.com',
+          role: 'user',
+          emailVerifiedAt: null,
+        },
+      ],
+      [],
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'gsub-1',
+            email: 'googleuser@gmail.com',
+            name: 'Google User',
+            email_verified: true,
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const state = await encryptSecret(
+      JSON.stringify({
+        nonce: 'n1',
+        mode: 'login',
+        includeDriveScope: false,
+        userId: null,
+        exp: Date.now() + 60_000,
+      }),
+      process.env.ENCRYPTION_KEY!,
+    );
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`,
+      cookies: { akd_oauth_state: 'n1' },
+    });
+
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe(
+      'http://localhost:5173/login?verifyPending=1&email=googleuser%40gmail.com',
+    );
+    expect(res.cookies.some((c) => c.name === 'akd_session')).toBe(false);
+  });
+});

@@ -1,0 +1,96 @@
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import type { DriveAccessStatus, RoutingPolicy, UserRole } from '@akaidrive/shared';
+import { apiRequest } from '../lib/api';
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  driveAccessStatus: DriveAccessStatus;
+  driveAccessEmail: string | null;
+  driveAccessRequestedAt: string | null;
+  driveAccessReviewedAt: string | null;
+  routingPolicy: RoutingPolicy;
+  minFreeReserveBytes: number;
+}
+
+interface AuthContextValue {
+  user: AuthUser | null;
+  loading: boolean;
+  features: { allowRegistration: boolean; googleOAuthEnabled: boolean };
+  theme: 'light' | 'dark';
+  toggleTheme: () => void;
+  refreshUser: () => Promise<void>;
+  logout: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [features, setFeatures] = useState({
+    allowRegistration: true,
+    googleOAuthEnabled: false,
+  });
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('akaidrive_theme');
+    return saved === 'dark' ? 'dark' : 'light';
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    localStorage.setItem('akaidrive_theme', theme);
+  }, [theme]);
+
+  const refreshUser = useCallback(async () => {
+    try {
+      const res = await apiRequest<{
+        user: AuthUser;
+        features: { allowRegistration: boolean; googleOAuthEnabled: boolean };
+      }>('/api/auth/me');
+      setUser(res.user);
+      setFeatures(res.features);
+    } catch {
+      setUser(null);
+      try {
+        const pub = await apiRequest<{ allowRegistration: boolean; googleOAuthEnabled: boolean }>(
+          '/api/auth/public-config',
+        );
+        setFeatures(pub);
+      } catch {
+        // Ignore
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshUser();
+  }, [refreshUser]);
+
+  const logout = useCallback(async () => {
+    await apiRequest('/api/auth/logout', { method: 'POST' });
+    setUser(null);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  return (
+    <AuthContext.Provider
+      value={{ user, loading, features, theme, toggleTheme, refreshUser, logout }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
+  return ctx;
+}

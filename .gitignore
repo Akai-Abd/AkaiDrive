@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+.cloudflare/
+.dev.vars*
+!.dev.vars.example
+.env
+.env.local
+*.log
+coverage/
+.DS_Store
+client_secret_*.json
+*Credentials*
+Admin Account
+oracle
+ecosystem.config.cjs
+nginx.conf.example

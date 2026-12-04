@@ -1,0 +1,938 @@
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  lte,
+  or,
+  sql,
+  type AnyColumn,
+  type SQL,
+} from 'drizzle-orm';
+import { z } from 'zod';
+import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
+import { getDb, type Database } from '../db/index.js';
+import { files, folders, storageAccounts } from '../db/schema.js';
+import { recordActivity } from '../lib/activity.js';
+import { escapeIlike, getFileExtension, isValidUuid } from '../lib/validation.js';
+import { requireSession } from '../middleware/auth.js';
+import { createProviderAdapter } from '../providers/factory.js';
+import { getRecycleRetentionDays } from '../services/settings.js';
+import { getUserAccessForFile, getUserAccessForFolder } from '../services/sharing.js';
+import { resolveConflict } from '../services/sync.js';
+import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
+
+function sanitizeContentDispositionName(name: string): string {
+  return name.replace(/["\\\r\n]/g, '_');
+}
+
+function likeLower(column: AnyColumn, pattern: string): SQL {
+  return sql`lower(${column}) like ${pattern.toLowerCase()} escape '\\'`;
+}
+
+async function fetchAccountMap(accountIds: string[], db: Database) {
+  const uniqueIds = Array.from(new Set(accountIds));
+  if (uniqueIds.length === 0) return new Map<string, typeof storageAccounts.$inferSelect>();
+  const rows = await db.select().from(storageAccounts).where(inArray(storageAccounts.id, uniqueIds));
+  return new Map(rows.map((a) => [a.id, a]));
+}
+
+async function setFilesTrashedOnProvider(
+  fileRows: Array<Pick<typeof files.$inferSelect, 'storageAccountId' | 'providerFileId'>>,
+  trashed: boolean,
+  db: Database,
+): Promise<void> {
+  if (fileRows.length === 0) return;
+  const accountMap = await fetchAccountMap(
+    fileRows.map((f) => f.storageAccountId),
+    db,
+  );
+  for (let i = 0; i < fileRows.length; i += 5) {
+    const batch = fileRows.slice(i, i + 5);
+    await Promise.all(
+      batch.map(async (f) => {
+        const account = accountMap.get(f.storageAccountId);
+        if (!account || account.status === 'disconnected') return;
+        const adapter = await createProviderAdapter(account);
+        await adapter.setTrashed?.(f.providerFileId, trashed);
+      }),
+    );
+  }
+}
+
+async function restoreSingleFile(
+  existing: typeof files.$inferSelect,
+  db: Database,
+): Promise<{ restored?: typeof files.$inferSelect; error?: { status: number; code: string; message: string } }> {
+  const [account] = await db
+    .select()
+    .from(storageAccounts)
+    .where(eq(storageAccounts.id, existing.storageAccountId))
+    .limit(1);
+
+  if (!account || account.status === 'disconnected') {
+    return {
+      error: {
+        status: 409,
+        code: 'PROVIDER_UNAVAILABLE',
+        message: 'Underlying storage account is disconnected',
+      },
+    };
+  }
+
+  const adapter = await createProviderAdapter(account);
+  const remoteMeta = await adapter.getMetadata(existing.providerFileId);
+  if (!remoteMeta) {
+    await db
+      .update(files)
+      .set({ status: 'missing', updatedAt: new Date() })
+      .where(eq(files.id, existing.id));
+    return {
+      error: {
+        status: 409,
+        code: 'PROVIDER_OBJECT_MISSING',
+        message: 'Underlying provider file no longer exists',
+      },
+    };
+  }
+  if (remoteMeta.trashed && adapter.setTrashed) {
+    await adapter.setTrashed(existing.providerFileId, false);
+  }
+
+  let targetFolderId = existing.originalFolderId ?? existing.folderId;
+  if (targetFolderId) {
+    const [folder] = await db
+      .select()
+      .from(folders)
+      .where(and(eq(folders.id, targetFolderId), isNull(folders.deletedAt)))
+      .limit(1);
+    if (!folder) targetFolderId = null;
+  }
+
+  const [restored] = await db
+    .update(files)
+    .set({
+      status: 'active',
+      folderId: targetFolderId,
+      deletedAt: null,
+      purgeAfterAt: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(files.id, existing.id))
+    .returning();
+
+  return { restored };
+}
+
+async function getDescendantFolderIds(userId: string, rootFolderId: string): Promise<string[]> {
+  const db = getDb();
+  const allFolders = await db
+    .select({ id: folders.id, parentId: folders.parentId })
+    .from(folders)
+    .where(eq(folders.userId, userId));
+
+  const byParent = new Map<string, string[]>();
+  for (const f of allFolders) {
+    if (!f.parentId) continue;
+    const list = byParent.get(f.parentId) || [];
+    list.push(f.id);
+    byParent.set(f.parentId, list);
+  }
+
+  const collected: string[] = [rootFolderId];
+  const queue = [rootFolderId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = byParent.get(current) || [];
+    for (const child of children) {
+      collected.push(child);
+      queue.push(child);
+    }
+  }
+  return collected;
+}
+
+export function registerFileRoutes(app: AppHono): void {
+  app.use('/api/folders/*', requireSession);
+  app.use('/api/folders', requireSession);
+  app.use('/api/files/*', requireSession);
+  app.use('/api/files', requireSession);
+
+  app.get('/api/folders/tree', async (c) => {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(folders)
+      .where(and(eq(folders.userId, c.get('authUser')!.id), isNull(folders.deletedAt)))
+      .orderBy(asc(folders.name));
+    return c.json({ success: true, data: rows });
+  });
+
+  app.post('/api/folders', async (c) => {
+    const schema = z.object({
+      name: z.string().trim().min(1).max(120),
+      parentId: z.string().uuid().nullable().optional(),
+      color: z.string().trim().max(32).nullable().optional(),
+      icon: z.string().trim().max(32).nullable().optional(),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message || 'Invalid folder' },
+        },
+        400,
+      );
+    }
+
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    let folderOwnerId = userId;
+    if (parsed.data.parentId) {
+      const parentAccess = await getUserAccessForFolder(userId, parsed.data.parentId, db);
+      if (!parentAccess || parentAccess.access.role === 'viewer') {
+        return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Parent folder not found' } }, 404);
+      }
+      folderOwnerId = parentAccess.folder.userId;
+    }
+
+    const [created] = await db
+      .insert(folders)
+      .values({
+        userId: folderOwnerId,
+        parentId: parsed.data.parentId ?? null,
+        name: parsed.data.name,
+        color: parsed.data.color ?? null,
+        icon: parsed.data.icon ?? null,
+      })
+      .returning();
+
+    return c.json({ success: true, data: created }, 201);
+  });
+
+  app.patch('/api/folders/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid folder ID' } }, 400);
+    }
+    const schema = z.object({
+      name: z.string().trim().min(1).max(120).optional(),
+      parentId: z.string().uuid().nullable().optional(),
+      color: z.string().trim().max(32).nullable().optional(),
+      icon: z.string().trim().max(32).nullable().optional(),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message || 'Invalid folder' },
+        },
+        400,
+      );
+    }
+
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const [existing] = await db
+      .select()
+      .from(folders)
+      .where(and(eq(folders.id, id), eq(folders.userId, userId)))
+      .limit(1);
+
+    if (!existing) {
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Folder not found' } }, 404);
+    }
+
+    if (parsed.data.parentId !== undefined && parsed.data.parentId !== null) {
+      const descendants = await getDescendantFolderIds(userId, id);
+      if (descendants.includes(parsed.data.parentId)) {
+        return c.json(
+          { success: false, error: { code: 'INVALID_MOVE', message: 'Cannot move a folder into itself or a descendant' } },
+          400,
+        );
+      }
+    }
+
+    const [updated] = await db
+      .update(folders)
+      .set({
+        ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+        ...(parsed.data.parentId !== undefined ? { parentId: parsed.data.parentId } : {}),
+        ...(parsed.data.color !== undefined ? { color: parsed.data.color } : {}),
+        ...(parsed.data.icon !== undefined ? { icon: parsed.data.icon } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(folders.id, id))
+      .returning();
+
+    return c.json({ success: true, data: updated });
+  });
+
+  app.delete('/api/folders/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid folder ID' } }, 400);
+    }
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const [folder] = await db
+      .select()
+      .from(folders)
+      .where(and(eq(folders.id, id), eq(folders.userId, userId)))
+      .limit(1);
+
+    if (!folder) {
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Folder not found' } }, 404);
+    }
+
+    const folderIds = await getDescendantFolderIds(userId, id);
+    const activeInFolders = await db
+      .select()
+      .from(files)
+      .where(and(eq(files.userId, userId), inArray(files.folderId, folderIds), eq(files.status, 'active')));
+    await setFilesTrashedOnProvider(activeInFolders, true, db);
+
+    const retentionDays = await getRecycleRetentionDays(db);
+    const now = new Date();
+    const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
+
+    const folderUpdate = db
+      .update(folders)
+      .set({ deletedAt: now, updatedAt: now })
+      .where(and(eq(folders.userId, userId), inArray(folders.id, folderIds)));
+
+    if (activeInFolders.length > 0) {
+      await db.batch([
+        folderUpdate,
+        db
+          .update(files)
+          .set({
+            status: 'trashed',
+            deletedAt: now,
+            purgeAfterAt,
+            originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
+            updatedAt: now,
+          })
+          .where(inArray(files.id, activeInFolders.map((f) => f.id))),
+      ]);
+    } else {
+      await folderUpdate;
+    }
+
+    return c.json({ success: true, data: { deletedFolderIds: folderIds } });
+  });
+
+  app.get('/api/files', async (c) => {
+    const q = c.req.query();
+    const userId = c.get('authUser')!.id;
+    const db = getDb();
+
+    const validStatuses = new Set(['active', 'trashed', 'missing', 'conflict']);
+    const status = (q.status || 'active') as 'active' | 'trashed' | 'missing' | 'conflict';
+    if (!validStatuses.has(status)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid file status filter' } }, 400);
+    }
+    if (q.folderId && !isValidUuid(q.folderId)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid folderId' } }, 400);
+    }
+    if (q.storageAccountId && !isValidUuid(q.storageAccountId)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid storageAccountId' } }, 400);
+    }
+
+    const page = Math.max(1, Number.parseInt(q.page || '1', 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number.parseInt(q.pageSize || '50', 10) || 50));
+
+    const conditions: SQL[] = [eq(files.userId, userId), eq(files.status, status)];
+
+    const isSearchActive = Boolean(
+      q.q || q.extension || q.type || q.storageAccountId || q.minSize || q.maxSize || q.dateFrom || q.dateTo,
+    );
+
+    if (!isSearchActive && status === 'active') {
+      if (q.folderId) {
+        conditions.push(eq(files.folderId, q.folderId));
+      } else {
+        conditions.push(isNull(files.folderId));
+      }
+    } else if (q.folderId) {
+      conditions.push(eq(files.folderId, q.folderId));
+    }
+
+    if (q.q) {
+      conditions.push(likeLower(files.name, `%${escapeIlike(q.q.trim())}%`));
+    }
+    if (q.extension) {
+      conditions.push(eq(files.extension, q.extension.trim().replace(/^\./, '').toLowerCase()));
+    }
+    if (q.storageAccountId) {
+      conditions.push(eq(files.storageAccountId, q.storageAccountId));
+    }
+    if (q.type === 'image') {
+      conditions.push(likeLower(files.mimeType, 'image/%'));
+    } else if (q.type === 'video') {
+      conditions.push(likeLower(files.mimeType, 'video/%'));
+    } else if (q.type === 'pdf') {
+      conditions.push(eq(files.mimeType, 'application/pdf'));
+    } else if (q.type === 'text') {
+      conditions.push(or(likeLower(files.mimeType, 'text/%'), eq(files.extension, 'csv'))!);
+    }
+    if (q.minSize) {
+      const min = Number.parseInt(q.minSize, 10);
+      if (Number.isFinite(min)) conditions.push(gte(files.sizeBytes, min));
+    }
+    if (q.maxSize) {
+      const max = Number.parseInt(q.maxSize, 10);
+      if (Number.isFinite(max)) conditions.push(lte(files.sizeBytes, max));
+    }
+    if (q.dateFrom) {
+      const d = new Date(q.dateFrom);
+      if (!Number.isNaN(d.getTime())) conditions.push(gte(files.createdAt, d));
+    }
+    if (q.dateTo) {
+      const d = new Date(q.dateTo);
+      if (!Number.isNaN(d.getTime())) conditions.push(lte(files.createdAt, d));
+    }
+
+    const sortDir = q.order === 'asc' ? asc : desc;
+    const sortCol =
+      q.sort === 'name'
+        ? files.name
+        : q.sort === 'size'
+          ? files.sizeBytes
+          : q.sort === 'updatedAt'
+            ? files.updatedAt
+            : q.sort === 'mimeType'
+              ? files.mimeType
+              : files.createdAt;
+
+    const whereExpr = and(...conditions);
+
+    const [items, countRow, childFolders] = await Promise.all([
+      db
+        .select({
+          id: files.id,
+          folderId: files.folderId,
+          storageAccountId: files.storageAccountId,
+          storageAccountName: storageAccounts.displayName,
+          provider: storageAccounts.provider,
+          name: files.name,
+          mimeType: files.mimeType,
+          extension: files.extension,
+          sizeBytes: files.sizeBytes,
+          status: files.status,
+          conflictDataJson: files.conflictDataJson,
+          deletedAt: files.deletedAt,
+          purgeAfterAt: files.purgeAfterAt,
+          createdAt: files.createdAt,
+          updatedAt: files.updatedAt,
+        })
+        .from(files)
+        .innerJoin(storageAccounts, eq(files.storageAccountId, storageAccounts.id))
+        .where(whereExpr)
+        .orderBy(sortDir(sortCol))
+        .limit(pageSize)
+        .offset((page - 1) * pageSize),
+      db
+        .select({ count: sql<number>`count(*)` })
+        .from(files)
+        .where(whereExpr),
+      status === 'active' && !isSearchActive
+        ? db
+            .select()
+            .from(folders)
+            .where(
+              and(
+                eq(folders.userId, userId),
+                isNull(folders.deletedAt),
+                q.folderId ? eq(folders.parentId, q.folderId) : isNull(folders.parentId),
+              ),
+            )
+            .orderBy(asc(folders.name))
+        : Promise.resolve([]),
+    ]);
+
+    return c.json({
+      success: true,
+      data: {
+        folders: childFolders,
+        files: items,
+        pagination: {
+          page,
+          pageSize,
+          total: Number(countRow[0]?.count ?? 0),
+        },
+      },
+    });
+  });
+
+  app.patch('/api/files/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid file ID' } }, 400);
+    }
+    const schema = z.object({
+      name: z.string().trim().min(1).max(255).optional(),
+      folderId: z.string().uuid().nullable().optional(),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message || 'Invalid input' },
+        },
+        400,
+      );
+    }
+
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const resolved = await getUserAccessForFile(userId, id, db);
+
+    if (!resolved || resolved.access.role === 'viewer') {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: resolved ? 'FORBIDDEN' : 'NOT_FOUND',
+            message: resolved ? 'Editor permission required to modify this file' : 'File not found',
+          },
+        },
+        resolved ? 403 : 404,
+      );
+    }
+    const existing = resolved.file;
+
+    if (parsed.data.folderId) {
+      const folderAccess = await getUserAccessForFolder(userId, parsed.data.folderId, db);
+      if (!folderAccess || folderAccess.access.role === 'viewer') {
+        return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Destination folder not found' } }, 404);
+      }
+    }
+
+    const nextName = parsed.data.name ?? existing.name;
+    const nextExt = getFileExtension(nextName);
+
+    if (parsed.data.name && parsed.data.name !== existing.name) {
+      const [account] = await db
+        .select()
+        .from(storageAccounts)
+        .where(eq(storageAccounts.id, existing.storageAccountId))
+        .limit(1);
+      if (account && account.status !== 'disconnected') {
+        const adapter = await createProviderAdapter(account);
+        await adapter.rename(existing.providerFileId, nextName);
+      }
+    }
+
+    const [updated] = await db
+      .update(files)
+      .set({
+        name: nextName,
+        extension: nextExt,
+        ...(parsed.data.folderId !== undefined ? { folderId: parsed.data.folderId } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(files.id, id))
+      .returning();
+
+    const ip = getClientIp(c);
+    if (parsed.data.name && parsed.data.name !== existing.name) {
+      await recordActivity({
+        userId,
+        action: 'file.renamed',
+        resourceType: 'file',
+        resourceId: id,
+        status: 'success',
+        ip,
+        metadata: { oldName: existing.name, newName: nextName },
+      });
+    }
+    if (parsed.data.folderId !== undefined && parsed.data.folderId !== existing.folderId) {
+      await recordActivity({
+        userId,
+        action: 'file.moved',
+        resourceType: 'file',
+        resourceId: id,
+        status: 'success',
+        ip,
+        metadata: { folderId: parsed.data.folderId },
+      });
+    }
+
+    return c.json({ success: true, data: updated });
+  });
+
+  app.post('/api/files/bulk', async (c) => {
+    const schema = z.object({
+      action: z.enum(['move', 'delete', 'restore', 'permanent_delete']),
+      fileIds: z.array(z.string().uuid()).min(1).max(200),
+      folderId: z.string().uuid().nullable().optional(),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message || 'Invalid bulk request' },
+        },
+        400,
+      );
+    }
+
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const owned = await db
+      .select()
+      .from(files)
+      .where(and(eq(files.userId, userId), inArray(files.id, parsed.data.fileIds)));
+
+    if (owned.length === 0) {
+      return c.json({ success: true, data: { affected: 0 } });
+    }
+
+    const ownedIds = owned.map((f) => f.id);
+    const now = new Date();
+
+    if (parsed.data.action === 'move') {
+      if (parsed.data.folderId) {
+        const [targetFolder] = await db
+          .select({ id: folders.id })
+          .from(folders)
+          .where(
+            and(
+              eq(folders.id, parsed.data.folderId),
+              eq(folders.userId, userId),
+              isNull(folders.deletedAt),
+            ),
+          )
+          .limit(1);
+        if (!targetFolder) {
+          return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Destination folder not found' } }, 404);
+        }
+      }
+      await db
+        .update(files)
+        .set({ folderId: parsed.data.folderId ?? null, updatedAt: now })
+        .where(inArray(files.id, ownedIds));
+      return c.json({ success: true, data: { affected: ownedIds.length } });
+    }
+
+    if (parsed.data.action === 'delete') {
+      await setFilesTrashedOnProvider(owned, true, db);
+      const retentionDays = await getRecycleRetentionDays(db);
+      const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
+      await db
+        .update(files)
+        .set({
+          status: 'trashed',
+          deletedAt: now,
+          purgeAfterAt,
+          originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
+          updatedAt: now,
+        })
+        .where(inArray(files.id, ownedIds));
+      return c.json({ success: true, data: { affected: ownedIds.length } });
+    }
+
+    if (parsed.data.action === 'restore') {
+      let restoredCount = 0;
+      for (const file of owned) {
+        const res = await restoreSingleFile(file, db);
+        if (res.restored) restoredCount += 1;
+      }
+      return c.json({ success: true, data: { affected: restoredCount } });
+    }
+
+    const accountMap = await fetchAccountMap(
+      owned.map((f) => f.storageAccountId),
+      db,
+    );
+
+    const deletedIds: string[] = [];
+    for (let i = 0; i < owned.length; i += 5) {
+      await Promise.all(
+        owned.slice(i, i + 5).map(async (file) => {
+          const account = accountMap.get(file.storageAccountId);
+          if (account && account.status !== 'disconnected') {
+            try {
+              const adapter = await createProviderAdapter(account);
+              await adapter.delete(file.providerFileId);
+              deletedIds.push(file.id);
+            } catch {
+              // Keep D1 record so transient Drive errors do not orphan remote files
+            }
+          } else {
+            deletedIds.push(file.id);
+          }
+        }),
+      );
+    }
+    if (deletedIds.length > 0) {
+      await db.delete(files).where(inArray(files.id, deletedIds));
+      await recordActivity({
+        userId,
+        action: 'file.permanent_deleted',
+        resourceType: 'file',
+        status: 'success',
+        ip: getClientIp(c),
+        metadata: { count: deletedIds.length },
+      });
+    }
+    if (deletedIds.length === 0 && owned.length > 0) {
+      return c.json(
+        { success: false, error: { code: 'PROVIDER_UNAVAILABLE', message: 'Failed to delete files from storage provider' } },
+        502,
+      );
+    }
+    return c.json({ success: true, data: { affected: deletedIds.length, failed: owned.length - deletedIds.length } });
+  });
+
+  app.delete('/api/files/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid file ID' } }, 400);
+    }
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const resolved = await getUserAccessForFile(userId, id, db);
+
+    if (!resolved || !resolved.access.allowDelete) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: resolved ? 'FORBIDDEN' : 'NOT_FOUND',
+            message: resolved ? 'Delete permission required' : 'File not found',
+          },
+        },
+        resolved ? 403 : 404,
+      );
+    }
+    const existing = resolved.file;
+    await setFilesTrashedOnProvider([existing], true, db);
+
+    const retentionDays = await getRecycleRetentionDays(db);
+    const now = new Date();
+    const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
+
+    const [updated] = await db
+      .update(files)
+      .set({
+        status: 'trashed',
+        deletedAt: now,
+        purgeAfterAt,
+        originalFolderId: existing.originalFolderId ?? existing.folderId,
+        updatedAt: now,
+      })
+      .where(eq(files.id, id))
+      .returning();
+
+    await recordActivity({
+      userId,
+      action: 'file.deleted',
+      resourceType: 'file',
+      resourceId: id,
+      status: 'success',
+      ip: getClientIp(c),
+      metadata: { name: existing.name },
+    });
+
+    return c.json({ success: true, data: updated });
+  });
+
+  app.post('/api/files/:id/restore', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid file ID' } }, 400);
+    }
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const [existing] = await db
+      .select()
+      .from(files)
+      .where(and(eq(files.id, id), eq(files.userId, userId)))
+      .limit(1);
+
+    if (!existing) {
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'File not found' } }, 404);
+    }
+
+    const result = await restoreSingleFile(existing, db);
+    if (result.error) {
+      return c.json(
+        { success: false, error: { code: result.error.code, message: result.error.message } },
+        result.error.status as 409,
+      );
+    }
+    const restored = result.restored!;
+
+    await recordActivity({
+      userId,
+      action: 'file.restored',
+      resourceType: 'file',
+      resourceId: id,
+      status: 'success',
+      ip: getClientIp(c),
+      metadata: { name: existing.name },
+    });
+
+    return c.json({ success: true, data: restored });
+  });
+
+  app.delete('/api/files/:id/permanent', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid file ID' } }, 400);
+    }
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const [existing] = await db
+      .select()
+      .from(files)
+      .where(and(eq(files.id, id), eq(files.userId, userId)))
+      .limit(1);
+
+    if (!existing) {
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'File not found' } }, 404);
+    }
+
+    const [account] = await db
+      .select()
+      .from(storageAccounts)
+      .where(eq(storageAccounts.id, existing.storageAccountId))
+      .limit(1);
+
+    if (account && account.status !== 'disconnected') {
+      const adapter = await createProviderAdapter(account);
+      await adapter.delete(existing.providerFileId);
+    }
+
+    await db.delete(files).where(eq(files.id, id));
+
+    await recordActivity({
+      userId,
+      action: 'file.permanent_deleted',
+      resourceType: 'file',
+      resourceId: id,
+      status: 'success',
+      ip: getClientIp(c),
+      metadata: { name: existing.name },
+    });
+
+    return c.json({ success: true, data: { deleted: true } });
+  });
+
+  app.post('/api/files/:id/resolve-conflict', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid file ID' } }, 400);
+    }
+    const schema = z.object({
+      resolution: z.enum(['keep_akaidrive', 'keep_provider', 'save_both']),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid resolution choice' } }, 400);
+    }
+
+    try {
+      const updated = await resolveConflict(id, c.get('authUser')!.id, parsed.data.resolution);
+      return c.json({ success: true, data: updated });
+    } catch (err) {
+      return c.json(
+        { success: false, error: { code: 'CONFLICT_ERROR', message: err instanceof Error ? err.message : 'Failed' } },
+        400,
+      );
+    }
+  });
+
+  app.get('/api/files/:id/content', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid file ID' } }, 400);
+    }
+    const download = c.req.query('download');
+    const db = getDb();
+
+    const resolved = await getUserAccessForFile(c.get('authUser')!.id, id, db);
+    if (!resolved) {
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'File not found' } }, 404);
+    }
+    const file = resolved.file;
+    const wantsDownload = download === '1' || download === 'true';
+    if (!resolved.access.allowDownload && (wantsDownload || !isInlinePreviewable(file.mimeType, file.name))) {
+      return c.json(
+        { success: false, error: { code: 'FORBIDDEN', message: 'Download permission disabled for this shared item' } },
+        403,
+      );
+    }
+
+    const [account] = await db
+      .select()
+      .from(storageAccounts)
+      .where(eq(storageAccounts.id, file.storageAccountId))
+      .limit(1);
+
+    if (!account || account.status === 'disconnected') {
+      return c.json({ success: false, error: { code: 'PROVIDER_UNAVAILABLE', message: 'Storage account is disconnected' } }, 409);
+    }
+
+    const adapter = await createProviderAdapter(account);
+    const rangeHeader = c.req.header('range');
+
+    let result;
+    try {
+      result = await adapter.download(file.providerFileId, rangeHeader, c.req.raw.signal);
+    } catch (err) {
+      const status = (err as { statusCode?: number }).statusCode ?? 502;
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: status === 404 ? 'NOT_FOUND' : 'PROVIDER_UNAVAILABLE',
+            message: err instanceof Error ? err.message : 'Failed to fetch file from Google Drive',
+          },
+        },
+        status as 404 | 502,
+      );
+    }
+
+    const inlineOk = isInlinePreviewable(file.mimeType, file.name);
+    const forceDownload = wantsDownload || !inlineOk;
+    const dispositionType = forceDownload ? 'attachment' : 'inline';
+    const safeName = sanitizeContentDispositionName(file.name);
+    const resolvedMime = resolvePreviewMime(file.mimeType, file.name);
+    const contentType =
+      !forceDownload && (resolvedMime === 'text/html' || resolvedMime === 'image/svg+xml')
+        ? 'text/plain; charset=utf-8'
+        : result.contentType && result.contentType !== 'application/octet-stream'
+          ? result.contentType
+          : resolvedMime;
+
+    const headers = new Headers();
+    headers.set('Content-Type', contentType);
+    headers.set(
+      'Content-Disposition',
+      `${dispositionType}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+    );
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Accept-Ranges', 'bytes');
+    if (!forceDownload) {
+      headers.set('Cache-Control', 'private, max-age=60');
+    }
+    if (result.contentLength !== undefined) {
+      headers.set('Content-Length', String(result.contentLength));
+    }
+    if (result.contentRange) {
+      headers.set('Content-Range', result.contentRange);
+    }
+
+    return new Response(result.stream, { status: result.status, headers });
+  });
+}

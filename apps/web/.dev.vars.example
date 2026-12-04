@@ -1,0 +1,10 @@
+# Copy to .dev.vars inside apps/web/ for local `npm run dev` (`cf dev`)
+NODE_ENV=development
+APP_URL=http://localhost:5173
+API_URL=http://localhost:5173
+SESSION_SECRET=change-me-session-secret-at-least-32-chars
+ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+RESEND_API_KEY=
+EMAIL_FROM=AkaiDrive <onboarding@resend.dev>
