@@ -5,7 +5,7 @@ import { getDb, runWithDb } from './db/index.js';
 import { files, folders, passwordResetTokens, sessions, storageAccounts } from './db/schema.js';
 import { createProviderAdapter } from './providers/factory.js';
 import { getRecycleRetentionDays } from './services/settings.js';
-import { cleanupExpiredUploads, reconcileStaleUploads } from './services/uploads.js';
+import { cleanupExpiredUploads, reconcileStaleUploads, refundAccountQuotas } from './services/uploads.js';
 import type { WorkerBindings } from './types/hono.js';
 
 const app = buildApp();
@@ -40,6 +40,7 @@ async function purgeExpiredRecycleBin(): Promise<void> {
     }
     if (remoteDeleted) {
       await db.delete(files).where(eq(files.id, file.id));
+      await refundAccountQuotas(db, [file]);
     }
   }
 

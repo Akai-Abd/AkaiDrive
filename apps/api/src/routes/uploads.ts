@@ -94,41 +94,6 @@ export function registerUploadRoutes(app: AppHono): void {
     }
   });
 
-  app.put('/api/uploads/:id/stream', requireSession, async (c) => {
-    const id = c.req.param('id');
-    if (!isValidUuid(id)) {
-      return c.json(
-        { success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid upload ID' } },
-        400,
-      );
-    }
-    try {
-      const bodyStream =
-        c.req.raw.body ??
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.close();
-          },
-        });
-      const result = await processUploadStream(id, c.get('authUser')!.id, bodyStream, getClientIp(c));
-      return c.json({
-        success: true,
-        data: { uploadId: result.upload.id, file: result.file },
-      });
-    } catch (err) {
-      return c.json(
-        {
-          success: false,
-          error: {
-            code: 'UPLOAD_FAILED',
-            message: err instanceof Error ? err.message : 'Streaming upload failed',
-          },
-        },
-        500,
-      );
-    }
-  });
-
   app.put('/api/uploads/:id/chunk', requireSession, async (c) => {
     const id = c.req.param('id');
     if (!isValidUuid(id)) {
@@ -233,66 +198,6 @@ export function registerUploadRoutes(app: AppHono): void {
       return c.json(
         { success: false, error: { code: 'NOT_FOUND', message: err instanceof Error ? err.message : 'Not found' } },
         404,
-      );
-    }
-  });
-
-  app.post('/api/uploads/:id/retry', requireSession, async (c) => {
-    const id = c.req.param('id');
-    if (!isValidUuid(id)) {
-      return c.json(
-        { success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid upload ID' } },
-        400,
-      );
-    }
-    const db = getDb();
-    const user = c.get('authUser')!;
-    const [failed] = await db
-      .select()
-      .from(uploads)
-      .where(eq(uploads.id, id))
-      .limit(1);
-
-    if (!failed || failed.userId !== user.id) {
-      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Upload not found' } }, 404);
-    }
-    if (failed.status === 'completed' && failed.fileId) {
-      return c.json({ success: true, data: { alreadyCompleted: true, fileId: failed.fileId } });
-    }
-
-    try {
-      const { upload, account } = await initiateUpload({
-        userId: user.id,
-        folderId: failed.folderId,
-        fileName: failed.fileName,
-        mimeType: failed.mimeType,
-        expectedSizeBytes: failed.expectedSizeBytes,
-        routingPolicy: user.routingPolicy,
-        minFreeReserveBytes: user.minFreeReserveBytes,
-      });
-
-      return c.json({
-        success: true,
-        data: {
-          uploadId: upload.id,
-          storageAccountId: account.id,
-          storageAccountName: account.displayName,
-          provider: account.provider,
-        },
-      });
-    } catch (err) {
-      if (err instanceof RoutingError) {
-        return c.json(
-          { success: false, error: { code: err.code, message: err.message } },
-          err.code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
-        );
-      }
-      return c.json(
-        {
-          success: false,
-          error: { code: 'RETRY_FAILED', message: err instanceof Error ? err.message : 'Retry failed' },
-        },
-        400,
       );
     }
   });

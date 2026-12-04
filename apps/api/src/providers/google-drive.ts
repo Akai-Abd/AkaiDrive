@@ -492,11 +492,11 @@ export class GoogleDriveAdapter implements StorageProvider {
       // Initial sync: list existing non-folder files inside Akaidrive/ root folder, then grab startPageToken
       let pageToken: string | undefined;
       do {
-        const q = encodeURIComponent(
+        const url = new URL('https://www.googleapis.com/drive/v3/files');
+        url.searchParams.set(
+          'q',
           `'${rootId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
         );
-        const url = new URL('https://www.googleapis.com/drive/v3/files');
-        url.searchParams.set('q', decodeURIComponent(q));
         url.searchParams.set(
           'fields',
           'nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime,trashed,parents)',

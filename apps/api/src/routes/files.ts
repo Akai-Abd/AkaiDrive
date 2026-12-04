@@ -13,21 +13,19 @@ import {
   type SQL,
 } from 'drizzle-orm';
 import { z } from 'zod';
-import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
+import { isInlinePreviewable } from '@akaidrive/shared';
 import { getDb, type Database } from '../db/index.js';
 import { files, folders, storageAccounts } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
-import { escapeIlike, getFileExtension, isValidUuid } from '../lib/validation.js';
+import { isValidUuid, escapeIlike, getFileExtension } from '../lib/validation.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
+import { isAuthExpiredError } from '../services/google-oauth.js';
 import { getRecycleRetentionDays } from '../services/settings.js';
-import { getUserAccessForFile, getUserAccessForFolder } from '../services/sharing.js';
+import { buildFileStreamResponse, getUserAccessForFile, getUserAccessForFolder } from '../services/sharing.js';
 import { resolveConflict } from '../services/sync.js';
+import { refundAccountQuotas } from '../services/uploads.js';
 import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
-
-function sanitizeContentDispositionName(name: string): string {
-  return name.replace(/["\\\r\n]/g, '_');
-}
 
 function likeLower(column: AnyColumn, pattern: string): SQL {
   return sql`lower(${column}) like ${pattern.toLowerCase()} escape '\\'`;
@@ -157,9 +155,7 @@ async function getDescendantFolderIds(userId: string, rootFolderId: string): Pro
 
 export function registerFileRoutes(app: AppHono): void {
   app.use('/api/folders/*', requireSession);
-  app.use('/api/folders', requireSession);
   app.use('/api/files/*', requireSession);
-  app.use('/api/files', requireSession);
 
   app.get('/api/folders/tree', async (c) => {
     const db = getDb();
@@ -294,7 +290,7 @@ export function registerFileRoutes(app: AppHono): void {
     const activeInFolders = await db
       .select()
       .from(files)
-      .where(and(eq(files.userId, userId), inArray(files.folderId, folderIds), eq(files.status, 'active')));
+      .where(and(inArray(files.folderId, folderIds), eq(files.status, 'active')));
     await setFilesTrashedOnProvider(activeInFolders, true, db);
 
     const retentionDays = await getRecycleRetentionDays(db);
@@ -347,20 +343,28 @@ export function registerFileRoutes(app: AppHono): void {
     const page = Math.max(1, Number.parseInt(q.page || '1', 10) || 1);
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(q.pageSize || '50', 10) || 50));
 
-    const conditions: SQL[] = [eq(files.userId, userId), eq(files.status, status)];
+    const conditions: SQL[] = [eq(files.status, status)];
 
     const isSearchActive = Boolean(
       q.q || q.extension || q.type || q.storageAccountId || q.minSize || q.maxSize || q.dateFrom || q.dateTo,
     );
 
-    if (!isSearchActive && status === 'active') {
-      if (q.folderId) {
+    let sharedFolderOwnerId: string | null = null;
+    if (q.folderId && status === 'active' && !isSearchActive) {
+      const folderAccess = await getUserAccessForFolder(userId, q.folderId, db);
+      if (folderAccess) {
+        sharedFolderOwnerId = folderAccess.folder.userId;
         conditions.push(eq(files.folderId, q.folderId));
       } else {
-        conditions.push(isNull(files.folderId));
+        conditions.push(eq(files.userId, userId), eq(files.folderId, q.folderId));
       }
-    } else if (q.folderId) {
-      conditions.push(eq(files.folderId, q.folderId));
+    } else {
+      conditions.push(eq(files.userId, userId));
+      if (!isSearchActive && status === 'active') {
+        conditions.push(isNull(files.folderId));
+      } else if (q.folderId) {
+        conditions.push(eq(files.folderId, q.folderId));
+      }
     }
 
     if (q.q) {
@@ -447,7 +451,7 @@ export function registerFileRoutes(app: AppHono): void {
             .from(folders)
             .where(
               and(
-                eq(folders.userId, userId),
+                eq(folders.userId, sharedFolderOwnerId ?? userId),
                 isNull(folders.deletedAt),
                 q.folderId ? eq(folders.parentId, q.folderId) : isNull(folders.parentId),
               ),
@@ -654,27 +658,35 @@ export function registerFileRoutes(app: AppHono): void {
       db,
     );
 
-    const deletedIds: string[] = [];
+    const deletedFiles: typeof owned = [];
     for (let i = 0; i < owned.length; i += 5) {
       await Promise.all(
         owned.slice(i, i + 5).map(async (file) => {
           const account = accountMap.get(file.storageAccountId);
-          if (account && account.status !== 'disconnected') {
+          if (file.status !== 'missing' && account && account.status !== 'disconnected') {
             try {
               const adapter = await createProviderAdapter(account);
               await adapter.delete(file.providerFileId);
-              deletedIds.push(file.id);
-            } catch {
-              // Keep D1 record so transient Drive errors do not orphan remote files
+              deletedFiles.push(file);
+            } catch (err) {
+              if (isAuthExpiredError(err)) {
+                deletedFiles.push(file);
+              }
+              // Otherwise keep D1 record so transient Drive errors do not orphan remote files
             }
           } else {
-            deletedIds.push(file.id);
+            deletedFiles.push(file);
           }
         }),
       );
     }
-    if (deletedIds.length > 0) {
+    if (deletedFiles.length > 0) {
+      const deletedIds = deletedFiles.map((f) => f.id);
       await db.delete(files).where(inArray(files.id, deletedIds));
+      await refundAccountQuotas(
+        db,
+        deletedFiles.filter((f) => f.status !== 'missing'),
+      );
       await recordActivity({
         userId,
         action: 'file.permanent_deleted',
@@ -684,13 +696,13 @@ export function registerFileRoutes(app: AppHono): void {
         metadata: { count: deletedIds.length },
       });
     }
-    if (deletedIds.length === 0 && owned.length > 0) {
+    if (deletedFiles.length === 0 && owned.length > 0) {
       return c.json(
         { success: false, error: { code: 'PROVIDER_UNAVAILABLE', message: 'Failed to delete files from storage provider' } },
         502,
       );
     }
-    return c.json({ success: true, data: { affected: deletedIds.length, failed: owned.length - deletedIds.length } });
+    return c.json({ success: true, data: { affected: deletedFiles.length, failed: owned.length - deletedFiles.length } });
   });
 
   app.delete('/api/files/:id', async (c) => {
@@ -808,12 +820,30 @@ export function registerFileRoutes(app: AppHono): void {
       .where(eq(storageAccounts.id, existing.storageAccountId))
       .limit(1);
 
-    if (account && account.status !== 'disconnected') {
-      const adapter = await createProviderAdapter(account);
-      await adapter.delete(existing.providerFileId);
+    if (existing.status !== 'missing' && account && account.status !== 'disconnected') {
+      try {
+        const adapter = await createProviderAdapter(account);
+        await adapter.delete(existing.providerFileId);
+      } catch (err) {
+        if (!isAuthExpiredError(err)) {
+          return c.json(
+            {
+              success: false,
+              error: {
+                code: 'PROVIDER_UNAVAILABLE',
+                message: err instanceof Error ? err.message : 'Failed to delete file from Google Drive',
+              },
+            },
+            502,
+          );
+        }
+      }
     }
 
     await db.delete(files).where(eq(files.id, id));
+    if (existing.status !== 'missing') {
+      await refundAccountQuotas(db, [existing]);
+    }
 
     await recordActivity({
       userId,
@@ -903,36 +933,9 @@ export function registerFileRoutes(app: AppHono): void {
       );
     }
 
-    const inlineOk = isInlinePreviewable(file.mimeType, file.name);
-    const forceDownload = wantsDownload || !inlineOk;
-    const dispositionType = forceDownload ? 'attachment' : 'inline';
-    const safeName = sanitizeContentDispositionName(file.name);
-    const resolvedMime = resolvePreviewMime(file.mimeType, file.name);
-    const contentType =
-      !forceDownload && (resolvedMime === 'text/html' || resolvedMime === 'image/svg+xml')
-        ? 'text/plain; charset=utf-8'
-        : result.contentType && result.contentType !== 'application/octet-stream'
-          ? result.contentType
-          : resolvedMime;
-
-    const headers = new Headers();
-    headers.set('Content-Type', contentType);
-    headers.set(
-      'Content-Disposition',
-      `${dispositionType}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-    );
-    headers.set('X-Content-Type-Options', 'nosniff');
-    headers.set('Accept-Ranges', 'bytes');
-    if (!forceDownload) {
-      headers.set('Cache-Control', 'private, max-age=60');
-    }
-    if (result.contentLength !== undefined) {
-      headers.set('Content-Length', String(result.contentLength));
-    }
-    if (result.contentRange) {
-      headers.set('Content-Range', result.contentRange);
-    }
-
-    return new Response(result.stream, { status: result.status, headers });
+    return buildFileStreamResponse(file, result, {
+      wantsDownload,
+      cacheControl: wantsDownload || !isInlinePreviewable(file.mimeType, file.name) ? undefined : 'private, max-age=60',
+    });
   });
 }

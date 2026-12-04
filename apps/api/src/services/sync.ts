@@ -58,16 +58,21 @@ export async function syncStorageAccount(
       .where(eq(files.storageAccountId, account.id));
     const existingByProviderId = new Map(existingRows.map((row) => [row.providerFileId, row]));
 
+    type BatchItem = Parameters<typeof db.batch>[0][number];
+    const pendingWrites: BatchItem[] = [];
+
     for (const change of changes) {
       try {
         const existing = existingByProviderId.get(change.providerFileId);
 
         if (change.removed) {
           if (existing && existing.status === 'active') {
-            await db
-              .update(files)
-              .set({ status: 'missing', updatedAt: new Date() })
-              .where(eq(files.id, existing.id));
+            pendingWrites.push(
+              db
+                .update(files)
+                .set({ status: 'missing', updatedAt: new Date() })
+                .where(eq(files.id, existing.id)),
+            );
             changesCount += 1;
           }
           continue;
@@ -79,16 +84,18 @@ export async function syncStorageAccount(
         if (remote.trashed) {
           if (existing && existing.status !== 'trashed') {
             const now = new Date();
-            await db
-              .update(files)
-              .set({
-                status: 'trashed',
-                deletedAt: existing.deletedAt ?? now,
-                purgeAfterAt: existing.purgeAfterAt ?? new Date(now.getTime() + retentionDays * 86_400_000),
-                originalFolderId: existing.originalFolderId ?? existing.folderId,
-                updatedAt: now,
-              })
-              .where(eq(files.id, existing.id));
+            pendingWrites.push(
+              db
+                .update(files)
+                .set({
+                  status: 'trashed',
+                  deletedAt: existing.deletedAt ?? now,
+                  purgeAfterAt: existing.purgeAfterAt ?? new Date(now.getTime() + retentionDays * 86_400_000),
+                  originalFolderId: existing.originalFolderId ?? existing.folderId,
+                  updatedAt: now,
+                })
+                .where(eq(files.id, existing.id)),
+            );
             changesCount += 1;
           }
           continue;
@@ -96,35 +103,45 @@ export async function syncStorageAccount(
 
         if (!existing) {
           const ext = getFileExtension(remote.name);
-          const [inserted] = await db
-            .insert(files)
-            .values({
-              userId,
-              folderId: null,
-              storageAccountId: account.id,
-              providerFileId: remote.providerFileId,
-              name: remote.name,
-              mimeType: remote.mimeType || 'application/octet-stream',
-              extension: ext,
-              sizeBytes: remote.sizeBytes,
-              checksum: remote.checksum ?? null,
-              providerModifiedAt: remote.modifiedAt ?? new Date(),
-              status: 'active',
-            })
-            .returning();
-          if (inserted) existingByProviderId.set(inserted.providerFileId, inserted);
+          const newRecord = {
+            userId,
+            folderId: null,
+            storageAccountId: account.id,
+            providerFileId: remote.providerFileId,
+            name: remote.name,
+            mimeType: remote.mimeType || 'application/octet-stream',
+            extension: ext,
+            sizeBytes: remote.sizeBytes,
+            checksum: remote.checksum ?? null,
+            providerModifiedAt: remote.modifiedAt ?? new Date(),
+            status: 'active' as const,
+          };
+          pendingWrites.push(db.insert(files).values(newRecord));
+          existingByProviderId.set(remote.providerFileId, {
+            id: '',
+            providerEtag: null,
+            conflictDataJson: null,
+            originalFolderId: null,
+            deletedAt: null,
+            purgeAfterAt: null,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            ...newRecord,
+          });
           changesCount += 1;
         } else {
           if (existing.status === 'trashed' || existing.status === 'missing') {
-            await db
-              .update(files)
-              .set({
-                status: 'active',
-                deletedAt: null,
-                purgeAfterAt: null,
-                updatedAt: new Date(),
-              })
-              .where(eq(files.id, existing.id));
+            pendingWrites.push(
+              db
+                .update(files)
+                .set({
+                  status: 'active',
+                  deletedAt: null,
+                  purgeAfterAt: null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(files.id, existing.id)),
+            );
             changesCount += 1;
             continue;
           }
@@ -138,33 +155,37 @@ export async function syncStorageAccount(
 
           if (remoteChanged && localModifiedSinceLastSync) {
             // FR-SYNC-003: Detect conflict without silently overwriting newer content
-            await db
-              .update(files)
-              .set({
-                status: 'conflict',
-                conflictDataJson: {
-                  providerName: remote.name,
-                  providerSizeBytes: remote.sizeBytes,
-                  providerChecksum: remote.checksum ?? null,
-                  providerModifiedAt: remote.modifiedAt?.toISOString() ?? null,
-                },
-                updatedAt: new Date(),
-              })
-              .where(eq(files.id, existing.id));
+            pendingWrites.push(
+              db
+                .update(files)
+                .set({
+                  status: 'conflict',
+                  conflictDataJson: {
+                    providerName: remote.name,
+                    providerSizeBytes: remote.sizeBytes,
+                    providerChecksum: remote.checksum ?? null,
+                    providerModifiedAt: remote.modifiedAt?.toISOString() ?? null,
+                  },
+                  updatedAt: new Date(),
+                })
+                .where(eq(files.id, existing.id)),
+            );
             changesCount += 1;
           } else if (remoteChanged) {
             const ext = getFileExtension(remote.name);
-            await db
-              .update(files)
-              .set({
-                name: remote.name,
-                extension: ext,
-                sizeBytes: remote.sizeBytes,
-                checksum: remote.checksum ?? existing.checksum,
-                providerModifiedAt: remote.modifiedAt ?? new Date(),
-                updatedAt: new Date(),
-              })
-              .where(eq(files.id, existing.id));
+            pendingWrites.push(
+              db
+                .update(files)
+                .set({
+                  name: remote.name,
+                  extension: ext,
+                  sizeBytes: remote.sizeBytes,
+                  checksum: remote.checksum ?? existing.checksum,
+                  providerModifiedAt: remote.modifiedAt ?? new Date(),
+                  updatedAt: new Date(),
+                })
+                .where(eq(files.id, existing.id)),
+            );
             changesCount += 1;
           }
         }
@@ -176,6 +197,11 @@ export async function syncStorageAccount(
           error: itemErr instanceof Error ? itemErr.message : 'Sync item failed',
         });
       }
+    }
+
+    for (let i = 0; i < pendingWrites.length; i += 50) {
+      const chunk = pendingWrites.slice(i, i + 50);
+      await db.batch(chunk as unknown as [Parameters<typeof db.batch>[0][0], ...Parameters<typeof db.batch>[0]]);
     }
 
     const now = new Date();

@@ -640,6 +640,36 @@ export async function finalizeUploadRecord(
   return fileRow;
 }
 
+export async function refundAccountQuotas(
+  db: Database,
+  deletedFiles: Array<Pick<typeof files.$inferSelect, 'storageAccountId' | 'sizeBytes'>>,
+): Promise<void> {
+  const bytesByAccount = new Map<string, number>();
+  for (const f of deletedFiles) {
+    if (f.sizeBytes > 0) {
+      bytesByAccount.set(f.storageAccountId, (bytesByAccount.get(f.storageAccountId) ?? 0) + f.sizeBytes);
+    }
+  }
+  if (bytesByAccount.size === 0) return;
+
+  const now = new Date();
+  const updates = Array.from(bytesByAccount.entries()).map(([accountId, freedBytes]) =>
+    db
+      .update(storageAccounts)
+      .set({
+        quotaUsedBytes: sql`CASE WHEN ${storageAccounts.quotaUsedBytes} IS NOT NULL THEN max(0, ${storageAccounts.quotaUsedBytes} - ${freedBytes}) ELSE NULL END`,
+        quotaAvailableBytes: sql`CASE
+          WHEN ${storageAccounts.quotaAvailableBytes} IS NULL THEN NULL
+          WHEN ${storageAccounts.quotaTotalBytes} IS NOT NULL THEN min(${storageAccounts.quotaTotalBytes}, ${storageAccounts.quotaAvailableBytes} + ${freedBytes})
+          ELSE ${storageAccounts.quotaAvailableBytes} + ${freedBytes}
+        END`,
+        updatedAt: now,
+      })
+      .where(eq(storageAccounts.id, accountId)),
+  );
+  await db.batch(updates as [typeof updates[0], ...typeof updates]);
+}
+
 export async function reconcileStaleUploads(staleBeforeMs = 2 * 60 * 1000): Promise<number> {
   const db = getDb();
   const now = new Date();

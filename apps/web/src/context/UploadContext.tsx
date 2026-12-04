@@ -179,7 +179,9 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
           etaSeconds: 0,
         });
         doneCallbacks.current.get(task.localId)?.();
+        doneCallbacks.current.delete(task.localId);
       } catch (err) {
+        doneCallbacks.current.delete(task.localId);
         const msg = err instanceof Error ? err.message : 'Upload failed';
         if (msg === 'ABORTED') {
           updateTask(task.localId, { status: 'cancelled', etaSeconds: null });
@@ -227,6 +229,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   const cancelTask = useCallback(
     async (localId: string) => {
       cancelledRef.current.add(localId);
+      doneCallbacks.current.delete(localId);
       pendingQueueRef.current = pendingQueueRef.current.filter((t) => t.localId !== localId);
       const xhr = xhrMap.current.get(localId);
       if (xhr) xhr.abort();

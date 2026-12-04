@@ -15,7 +15,6 @@ import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
 
 export function registerStorageRoutes(app: AppHono): void {
   app.use('/api/storage-accounts/*', requireSession);
-  app.use('/api/storage-accounts', requireSession);
 
   app.post('/api/storage-accounts/request-access', async (c) => {
     const schema = z.object({

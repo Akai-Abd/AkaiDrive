@@ -235,11 +235,14 @@ export function LoginPage() {
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             {mode === 'register' && (
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                <label htmlFor="auth-name" className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
                   Name
                 </label>
                 <input
+                  id="auth-name"
+                  name="name"
                   type="text"
+                  autoComplete="name"
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -250,11 +253,14 @@ export function LoginPage() {
 
             {mode !== 'reset' && (
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                <label htmlFor="auth-email" className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
                   Email
                 </label>
                 <input
+                  id="auth-email"
+                  name="email"
                   type="email"
+                  autoComplete="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -265,11 +271,14 @@ export function LoginPage() {
 
             {mode !== 'forgot' && (
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                <label htmlFor="auth-password" className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
                   {mode === 'reset' ? 'New Password' : 'Password'}
                 </label>
                 <input
+                  id="auth-password"
+                  name="password"
                   type="password"
+                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                   required
                   minLength={8}
                   value={password}
@@ -281,11 +290,14 @@ export function LoginPage() {
 
             {mode === 'register' && (
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                <label htmlFor="auth-password-confirm" className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
                   Confirm Password
                 </label>
                 <input
+                  id="auth-password-confirm"
+                  name="passwordConfirmation"
                   type="password"
+                  autoComplete="new-password"
                   required
                   minLength={8}
                   value={passwordConfirmation}

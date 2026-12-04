@@ -1,8 +1,47 @@
 import { and, eq, isNull } from 'drizzle-orm';
+import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
 import { getEnv } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
 import { files, folders, permissions, shares } from '../db/schema.js';
 import { bytesToBase64Url, sha256Hex, timingSafeEqualBytes } from '../lib/crypto.js';
+import type { DownloadResult } from '../providers/types.js';
+
+export function buildFileStreamResponse(
+  file: { name: string; mimeType: string },
+  result: DownloadResult,
+  options: { wantsDownload: boolean; cacheControl?: string },
+): Response {
+  const inlineOk = isInlinePreviewable(file.mimeType, file.name);
+  const forceDownload = options.wantsDownload || !inlineOk;
+  const safeName = file.name.replace(/["\\\r\n]/g, '_');
+  const resolvedMime = resolvePreviewMime(file.mimeType, file.name);
+  const contentType =
+    !forceDownload && (resolvedMime === 'text/html' || resolvedMime === 'image/svg+xml')
+      ? 'text/plain; charset=utf-8'
+      : result.contentType && result.contentType !== 'application/octet-stream'
+        ? result.contentType
+        : resolvedMime;
+
+  const headers = new Headers();
+  headers.set('Content-Type', contentType);
+  headers.set(
+    'Content-Disposition',
+    `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+  );
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Accept-Ranges', 'bytes');
+  if (options.cacheControl) {
+    headers.set('Cache-Control', options.cacheControl);
+  }
+  if (result.contentLength !== undefined) {
+    headers.set('Content-Length', String(result.contentLength));
+  }
+  if (result.contentRange) {
+    headers.set('Content-Range', result.contentRange);
+  }
+
+  return new Response(result.stream, { status: result.status, headers });
+}
 
 const encoder = new TextEncoder();
 

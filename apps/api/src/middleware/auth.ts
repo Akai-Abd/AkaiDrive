@@ -39,6 +39,34 @@ export function clearSessionCookie(c: AppContext): void {
   deleteCookie(c, SESSION_COOKIE_NAME, { path: '/' });
 }
 
+function toAuthUser(row: {
+  userId: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  driveAccessStatus: DriveAccessStatus | null;
+  driveAccessEmail: string | null;
+  driveAccessRequestedAt: Date | null;
+  driveAccessReviewedAt: Date | null;
+  routingPolicy: RoutingPolicy;
+  minFreeReserveBytes: number;
+  emailVerifiedAt: Date | null;
+}): AuthUser {
+  return {
+    id: row.userId,
+    name: row.name,
+    email: row.email,
+    role: row.role,
+    driveAccessStatus: row.driveAccessStatus ?? 'none',
+    driveAccessEmail: row.driveAccessEmail ?? null,
+    driveAccessRequestedAt: row.driveAccessRequestedAt ?? null,
+    driveAccessReviewedAt: row.driveAccessReviewedAt ?? null,
+    routingPolicy: row.routingPolicy,
+    minFreeReserveBytes: row.minFreeReserveBytes,
+    emailVerifiedAt: row.emailVerifiedAt,
+  };
+}
+
 export function checkCsrfOrigin(c: AppContext): boolean {
   const method = c.req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
@@ -48,6 +76,16 @@ export function checkCsrfOrigin(c: AppContext): boolean {
 
   const env = getEnv();
   const allowed = new Set([new URL(env.APP_URL).origin, new URL(env.API_URL).origin]);
+  if (c.req.url) {
+    try {
+      const reqUrl = new URL(c.req.url);
+      if (reqUrl.hostname === 'localhost' || reqUrl.hostname === '127.0.0.1') {
+        allowed.add(reqUrl.origin);
+      }
+    } catch {
+      // Ignore synthetic request URLs in unit tests
+    }
+  }
 
   const origin = c.req.header('origin');
   if (origin) {
@@ -104,19 +142,7 @@ export async function authenticateSession(
     return { status: 401, code: 'UNAUTHORIZED', message: 'Session expired or invalid' };
   }
 
-  c.set('authUser', {
-    id: row.userId,
-    name: row.name,
-    email: row.email,
-    role: row.role,
-    driveAccessStatus: row.driveAccessStatus ?? 'none',
-    driveAccessEmail: row.driveAccessEmail ?? null,
-    driveAccessRequestedAt: row.driveAccessRequestedAt ?? null,
-    driveAccessReviewedAt: row.driveAccessReviewedAt ?? null,
-    routingPolicy: row.routingPolicy,
-    minFreeReserveBytes: row.minFreeReserveBytes,
-    emailVerifiedAt: row.emailVerifiedAt,
-  });
+  c.set('authUser', toAuthUser(row));
   c.set('authSource', 'session');
   return null;
 }
@@ -199,19 +225,7 @@ export const requireApiKey: MiddlewareHandler<HonoAppEnv> = async (c, next) => {
 
   await db.update(apiKeys).set({ lastUsedAt: now }).where(eq(apiKeys.id, row.apiKeyId));
 
-  c.set('authUser', {
-    id: row.userId,
-    name: row.name,
-    email: row.email,
-    role: row.role,
-    driveAccessStatus: row.driveAccessStatus ?? 'none',
-    driveAccessEmail: row.driveAccessEmail ?? null,
-    driveAccessRequestedAt: row.driveAccessRequestedAt ?? null,
-    driveAccessReviewedAt: row.driveAccessReviewedAt ?? null,
-    routingPolicy: row.routingPolicy,
-    minFreeReserveBytes: row.minFreeReserveBytes,
-    emailVerifiedAt: row.emailVerifiedAt,
-  });
+  c.set('authUser', toAuthUser(row));
   c.set('authSource', 'api_key');
   await next();
 };

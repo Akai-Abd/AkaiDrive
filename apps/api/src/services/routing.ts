@@ -250,58 +250,98 @@ export async function reserveDestinationAndCreateUpload(
     createdAt: a.createdAt,
   }));
 
-  const selected = selectDestinationPure(
-    candidates,
-    input.expectedSizeBytes,
-    input.policy,
-    input.minFreeReserveBytes,
-    rrRow?.lastRoundRobinAccountId ?? null,
-    input.manualAccountId,
-  );
+  const excludedIds = new Set<string>();
+  const maxAttempts = Math.max(1, candidates.length);
 
-  const expiresAt = new Date(Date.now() + RESERVATION_TTL_MS);
-  const insertUploadQuery = db
-    .insert(uploads)
-    .values({
-      userId: input.userId,
-      folderId: input.folderId,
-      storageAccountId: selected.accountId,
-      fileName: input.fileName,
-      mimeType: input.mimeType,
-      expectedSizeBytes: input.expectedSizeBytes,
-      uploadedBytes: 0,
-      reservedBytes: input.expectedSizeBytes,
-      idempotencyKey: input.idempotencyKey ?? null,
-      status: 'preparing',
-      expiresAt,
-    })
-    .returning();
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const remainingCandidates = candidates.filter((c) => !excludedIds.has(c.id));
+    const selected = selectDestinationPure(
+      remainingCandidates,
+      input.expectedSizeBytes,
+      input.policy,
+      input.minFreeReserveBytes,
+      rrRow?.lastRoundRobinAccountId ?? null,
+      input.manualAccountId,
+    );
 
-  let uploadRow: typeof uploads.$inferSelect;
-  if (input.policy === 'round_robin' && !input.manualAccountId) {
-    const [insertedRows] = await db.batch([
-      insertUploadQuery,
-      db
-        .insert(routingState)
-        .values({
-          userId: input.userId,
-          lastRoundRobinAccountId: selected.accountId,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: routingState.userId,
-          set: {
+    const expiresAt = new Date(Date.now() + RESERVATION_TTL_MS);
+    const insertUploadQuery = db
+      .insert(uploads)
+      .values({
+        userId: input.userId,
+        folderId: input.folderId,
+        storageAccountId: selected.accountId,
+        fileName: input.fileName,
+        mimeType: input.mimeType,
+        expectedSizeBytes: input.expectedSizeBytes,
+        uploadedBytes: 0,
+        reservedBytes: input.expectedSizeBytes,
+        idempotencyKey: input.idempotencyKey ?? null,
+        status: 'preparing',
+        expiresAt,
+      })
+      .returning();
+
+    let uploadRow: typeof uploads.$inferSelect;
+    if (input.policy === 'round_robin' && !input.manualAccountId) {
+      const [insertedRows] = await db.batch([
+        insertUploadQuery,
+        db
+          .insert(routingState)
+          .values({
+            userId: input.userId,
             lastRoundRobinAccountId: selected.accountId,
             updatedAt: now,
-          },
-        }),
-    ]);
-    uploadRow = insertedRows[0];
-  } else {
-    const [inserted] = await insertUploadQuery;
-    uploadRow = inserted;
+          })
+          .onConflictDoUpdate({
+            target: routingState.userId,
+            set: {
+              lastRoundRobinAccountId: selected.accountId,
+              updatedAt: now,
+            },
+          }),
+      ]);
+      uploadRow = insertedRows[0];
+    } else {
+      const [inserted] = await insertUploadQuery;
+      uploadRow = inserted;
+    }
+
+    const selectedAccount = lockedAccounts.find((a) => a.id === selected.accountId)!;
+
+    // Verify no concurrent request oversubscribed this account between read and insert.
+    if (selectedAccount.quotaAvailableBytes !== null && input.expectedSizeBytes > 0) {
+      const [checkRow] = await db
+        .select({
+          totalReserved: sql<number>`coalesce(sum(${uploads.reservedBytes}), 0)`,
+        })
+        .from(uploads)
+        .where(
+          and(
+            eq(uploads.storageAccountId, selected.accountId),
+            inArray(uploads.status, ['queued', 'preparing', 'uploading', 'processing']),
+            gt(uploads.expiresAt, now),
+          ),
+        );
+      const totalReserved = Number(checkRow?.totalReserved ?? 0);
+      if (selectedAccount.quotaAvailableBytes - totalReserved - input.minFreeReserveBytes < 0) {
+        await db.delete(uploads).where(eq(uploads.id, uploadRow.id));
+        if (input.manualAccountId) {
+          throw new RoutingError(
+            'INSUFFICIENT_STORAGE',
+            `Destination "${selectedAccount.displayName}" does not have enough available capacity.`,
+          );
+        }
+        excludedIds.add(selected.accountId);
+        continue;
+      }
+    }
+
+    return { upload: uploadRow, account: selectedAccount, deduplicated: false };
   }
 
-  const selectedAccount = lockedAccounts.find((a) => a.id === selected.accountId)!;
-  return { upload: uploadRow, account: selectedAccount, deduplicated: false };
+  throw new RoutingError(
+    'INSUFFICIENT_STORAGE',
+    'No eligible storage destination has enough available capacity.',
+  );
 }

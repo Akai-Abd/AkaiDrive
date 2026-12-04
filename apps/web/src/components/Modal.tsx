@@ -93,18 +93,25 @@ export function PromptModal({
 }) {
   const [value, setValue] = useState(initialValue);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    if (open) setValue(initialValue);
+    if (open) {
+      setValue(initialValue);
+      setError('');
+    }
   }, [open, initialValue]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!value.trim()) return;
     setBusy(true);
+    setError('');
     try {
       await onSubmit(value.trim());
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Request failed');
     } finally {
       setBusy(false);
     }
@@ -113,6 +120,11 @@ export function PromptModal({
   return (
     <Modal open={open} onClose={onClose} title={title} maxWidthClass="max-w-md">
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        {error && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs">
+            {error}
+          </div>
+        )}
         <div>
           <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
             {label}
@@ -165,12 +177,20 @@ export function ConfirmModal({
   onConfirm: () => Promise<void> | void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (open) setError('');
+  }, [open]);
 
   const handleConfirm = async () => {
     setBusy(true);
+    setError('');
     try {
       await onConfirm();
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed');
     } finally {
       setBusy(false);
     }
@@ -179,6 +199,11 @@ export function ConfirmModal({
   return (
     <Modal open={open} onClose={onClose} title={title} maxWidthClass="max-w-md">
       <div className="space-y-4">
+        {error && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs">
+            {error}
+          </div>
+        )}
         <p className="text-sm text-slate-600 dark:text-slate-300">{message}</p>
         <div className="flex justify-end gap-2">
           <button

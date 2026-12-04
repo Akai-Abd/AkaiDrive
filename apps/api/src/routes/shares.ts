@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import { getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
-import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
+import { isInlinePreviewable } from '@akaidrive/shared';
 import { getEnv, scheduleBackground } from '../config/env.js';
 import { getDb } from '../db/index.js';
 import { files, folders, permissions, shares, storageAccounts, users } from '../db/schema.js';
@@ -17,6 +17,7 @@ import { rateLimit } from '../lib/rate-limit.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import {
+  buildFileStreamResponse,
   findActiveShareByRawToken,
   getUserAccessForFolder,
   isFolderDescendantOf,
@@ -24,10 +25,6 @@ import {
   verifyShareUnlockCookie,
 } from '../services/sharing.js';
 import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
-
-function sanitizeDispositionName(name: string): string {
-  return name.replace(/["\\\r\n]/g, '_');
-}
 
 export function registerSharesRoutes(app: AppHono): void {
   app.get('/api/shares', requireSession, async (c) => {
@@ -575,36 +572,10 @@ export function registerSharesRoutes(app: AppHono): void {
       );
     }
 
-    const inlineOk = isInlinePreviewable(file.mimeType, file.name);
-    const forceDownload = wantsDownload || !inlineOk;
-    const safeName = sanitizeDispositionName(file.name);
-    const resolvedMime = resolvePreviewMime(file.mimeType, file.name);
-    const contentType =
-      !forceDownload && (resolvedMime === 'text/html' || resolvedMime === 'image/svg+xml')
-        ? 'text/plain; charset=utf-8'
-        : result.contentType && result.contentType !== 'application/octet-stream'
-          ? result.contentType
-          : resolvedMime;
-
-    const headers = new Headers();
-    headers.set('Content-Type', contentType);
-    headers.set(
-      'Content-Disposition',
-      `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
-    );
-    headers.set('X-Content-Type-Options', 'nosniff');
-    headers.set('Accept-Ranges', 'bytes');
-    if (!share.allowDownload) {
-      headers.set('Cache-Control', 'no-store');
-    }
-    if (result.contentLength !== undefined) {
-      headers.set('Content-Length', String(result.contentLength));
-    }
-    if (result.contentRange) {
-      headers.set('Content-Range', result.contentRange);
-    }
-
-    return new Response(result.stream, { status: result.status, headers });
+    return buildFileStreamResponse(file, result, {
+      wantsDownload,
+      cacheControl: share.allowDownload ? undefined : 'no-store',
+    });
   });
 
   app.get('/api/permissions', requireSession, async (c) => {

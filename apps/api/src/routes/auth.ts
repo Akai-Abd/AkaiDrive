@@ -533,7 +533,7 @@ export function registerAuthRoutes(app: AppHono): void {
     if (mode === 'connect_drive') {
       const authErr = await authenticateSession(c);
       if (authErr) {
-        return c.json({ success: false, error: { code: authErr.code, message: authErr.message } }, authErr.status);
+        return c.redirect(`${env.APP_URL}/login?error=${encodeURIComponent('Please sign in first')}`);
       }
       const authUser = c.get('authUser')!;
       if (authUser.role !== 'admin' && authUser.driveAccessStatus !== 'approved') {
