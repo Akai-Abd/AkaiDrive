@@ -1,13 +1,10 @@
-import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Eye, HardDrive, RefreshCw, Sparkles, Upload } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { FilePreviewModal } from '../components/FilePreviewModal';
-import { TiltCard } from '../components/TiltCard';
 import { useUploads } from '../context/UploadContext';
 import { apiRequest } from '../lib/api';
 import { formatBytes, formatRelativeTime } from '../lib/format';
-
-const CloudCore3D = React.lazy(() => import('../components/CloudCore3D'));
 
 interface DashboardData {
   overview: {
@@ -137,7 +134,7 @@ export function DashboardPage() {
         </div>
       )}
 
-      {/* 3D Interactive Hero + Quick Dropzone */}
+      {/* Bento Hero: Quick Dropzone + Live Capacity Summary */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -151,26 +148,26 @@ export function DashboardPage() {
             enqueueFiles(e.dataTransfer.files, { onDone: () => void load() });
           }
         }}
-        className={`relative rounded-3xl glass-panel p-4 sm:p-6 md:p-7 overflow-hidden transition-all ${
-          dragActive ? 'ring-2 ring-cyan-400 scale-[1.01]' : ''
+        className={`relative rounded-3xl glass-panel p-5 sm:p-6 md:p-7 transition-all ${
+          dragActive ? 'ring-2 ring-cyan-400 bg-indigo-500/5' : ''
         }`}
       >
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-center">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
           <div className="lg:col-span-7 space-y-4">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/15 border border-indigo-400/30 text-xs font-semibold text-indigo-600 dark:text-indigo-300">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-xs font-semibold text-indigo-600 dark:text-indigo-300">
               <Sparkles className="w-3.5 h-3.5" />
               {isUploading ? 'Streaming Upload Active' : 'Intelligent Storage Mesh'}
             </div>
             <div>
-              <h1 className="text-xl sm:text-2xl md:text-3xl font-extrabold tracking-tight">
-                Unified Google Drive Dashboard
+              <h1 className="text-xl sm:text-2xl md:text-3xl font-bold tracking-tight">
+                Unified Google Drive Workspace
               </h1>
-              <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                {overview.connectedProvidersCount} connected Drive account(s) · Tap Quick Upload or
-                drop files here to auto-route uploads.
+              <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">
+                {overview.connectedProvidersCount} connected Drive account(s) · Drop files anywhere
+                here or use Quick Upload to auto-route storage.
               </p>
             </div>
-            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -186,96 +183,146 @@ export function DashboardPage() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-sm font-semibold shadow-lg shadow-indigo-500/30"
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-sm font-semibold shadow-sm shadow-indigo-500/25 transition-all"
               >
                 <Upload className="w-4 h-4" />
                 <span>Quick Upload</span>
               </button>
               <Link
                 to="/files"
-                className="text-center px-4 py-2.5 rounded-xl border border-slate-300/80 dark:border-slate-700 hover:bg-slate-200/40 dark:hover:bg-slate-800/60 text-sm font-semibold"
+                className="text-center px-4 py-2.5 rounded-xl border border-zinc-200/80 dark:border-white/[0.1] hover:bg-zinc-200/40 dark:hover:bg-white/[0.05] text-sm font-semibold transition-colors"
               >
                 Open File Manager
               </Link>
             </div>
           </div>
 
-          <div className="lg:col-span-5 h-44 sm:h-52 md:h-60 pointer-events-none sm:pointer-events-auto">
-            <Suspense
-              fallback={
-                <div className="h-full flex items-center justify-center text-xs text-slate-400">
-                  Loading 3D Core...
+          <div className="lg:col-span-5 rounded-2xl border border-zinc-200/70 dark:border-white/[0.08] bg-white/50 dark:bg-white/[0.03] p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  Pool Capacity
                 </div>
-              }
-            >
-              <CloudCore3D
-                isUploading={isUploading}
-                nodes={data.providers.map((p) => ({
-                  id: p.id,
-                  label: p.displayName,
-                  status: p.status,
-                  utilizationPct: p.utilizationPct,
-                }))}
-                className="h-full w-full"
-              />
-            </Suspense>
+                <div className="text-lg font-bold tabular-nums mt-0.5">
+                  {overview.knownTotalBytes > 0
+                    ? `${formatBytes(overview.knownUsedBytes)} / ${formatBytes(overview.knownTotalBytes)}`
+                    : 'Quota Pending'}
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 tabular-nums">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    isUploading ? 'bg-cyan-400 animate-pulse' : 'bg-emerald-500'
+                  }`}
+                />
+                {overallPct}% used
+              </span>
+            </div>
+
+            <div className="h-2.5 w-full rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden flex gap-0.5">
+              {overview.knownTotalBytes > 0 ? (
+                data.providers.map((p, idx) => {
+                  const pct = Math.max(0, (p.usedBytes / overview.knownTotalBytes) * 100);
+                  if (pct <= 0) return null;
+                  return (
+                    <div
+                      key={p.id}
+                      title={`${p.displayName}: ${formatBytes(p.usedBytes)}`}
+                      className="h-full first:rounded-l-full last:rounded-r-full transition-all"
+                      style={{
+                        width: `${pct}%`,
+                        backgroundColor: RING_COLORS[idx % RING_COLORS.length],
+                      }}
+                    />
+                  );
+                })
+              ) : (
+                <div className="h-full w-0" />
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {data.providers.length === 0 ? (
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Connect a Google Drive to start pooling space.
+                </span>
+              ) : (
+                data.providers.slice(0, 4).map((p, idx) => (
+                  <div
+                    key={p.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.06] text-[11px] max-w-full"
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: RING_COLORS[idx % RING_COLORS.length] }}
+                    />
+                    <span className="font-medium truncate max-w-[110px]">{p.displayName}</span>
+                    <span className="text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">
+                      {p.utilizationPct !== null ? `${p.utilizationPct}%` : '—'}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </div>
       </div>
 
-      {/* 3D Tilt KPI Cards */}
+      {/* Bento KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <TiltCard className="p-3.5 sm:p-5 min-w-0">
-          <div className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
+        <div className="rounded-2xl glass-panel p-4 sm:p-5 min-w-0 hover:border-indigo-400/40 transition-colors">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 truncate">
             Known Capacity
           </div>
-          <div className="text-lg sm:text-2xl font-extrabold mt-1 truncate">
+          <div className="text-lg sm:text-2xl font-bold tabular-nums mt-1.5 truncate">
             {overview.knownTotalBytes > 0 ? formatBytes(overview.knownTotalBytes) : 'Unknown'}
           </div>
-          <div className="mt-3 h-2 rounded-full bg-slate-200/70 dark:bg-slate-800 overflow-hidden">
+          <div className="mt-3 h-1.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-indigo-500 to-cyan-400 rounded-full"
               style={{ width: `${overallPct}%` }}
             />
           </div>
-        </TiltCard>
+        </div>
 
-        <TiltCard className="p-3.5 sm:p-5 min-w-0">
-          <div className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
+        <div className="rounded-2xl glass-panel p-4 sm:p-5 min-w-0 hover:border-indigo-400/40 transition-colors">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 truncate">
             Known Available
           </div>
-          <div className="text-lg sm:text-2xl font-extrabold mt-1 text-emerald-600 dark:text-emerald-400 truncate">
+          <div className="text-lg sm:text-2xl font-bold tabular-nums mt-1.5 text-emerald-600 dark:text-emerald-400 truncate">
             {formatBytes(overview.knownAvailableBytes)}
           </div>
-          <div className="text-[11px] sm:text-xs text-slate-500 mt-1.5 truncate">
+          <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 truncate tabular-nums">
             {formatBytes(overview.knownUsedBytes)} used ({overallPct}%)
           </div>
-        </TiltCard>
+        </div>
 
-        <TiltCard className="p-3.5 sm:p-5 min-w-0">
-          <div className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
+        <div className="rounded-2xl glass-panel p-4 sm:p-5 min-w-0 hover:border-indigo-400/40 transition-colors">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 truncate">
             Managed Files
           </div>
-          <div className="text-lg sm:text-2xl font-extrabold mt-1">{overview.storedFilesCount}</div>
-          <div className="text-[11px] sm:text-xs text-slate-500 mt-1.5 truncate">
+          <div className="text-lg sm:text-2xl font-bold tabular-nums mt-1.5">
+            {overview.storedFilesCount}
+          </div>
+          <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 truncate tabular-nums">
             {formatBytes(overview.totalManagedBytes)} tracked
           </div>
-        </TiltCard>
+        </div>
 
-        <TiltCard className="p-3.5 sm:p-5 min-w-0">
-          <div className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
+        <div className="rounded-2xl glass-panel p-4 sm:p-5 min-w-0 hover:border-indigo-400/40 transition-colors">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 truncate">
             Google Drives
           </div>
-          <div className="text-lg sm:text-2xl font-extrabold mt-1">
+          <div className="text-lg sm:text-2xl font-bold tabular-nums mt-1.5">
             {overview.connectedProvidersCount} / {overview.totalProvidersCount}
           </div>
           <Link
             to="/storage"
-            className="text-[11px] sm:text-xs font-semibold text-indigo-600 dark:text-cyan-400 hover:underline mt-1.5 inline-block"
+            className="text-xs font-semibold text-indigo-600 dark:text-cyan-400 hover:underline mt-1.5 inline-block"
           >
             Manage accounts →
           </Link>
-        </TiltCard>
+        </div>
       </div>
 
       {/* Storage Distribution Chart + Per-Account Quota Cards */}
@@ -348,7 +395,10 @@ export function DashboardPage() {
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {data.providers.map((p) => (
-                <TiltCard key={p.id} intensity={5} className="p-4 space-y-3">
+                <div
+                  key={p.id}
+                  className="rounded-2xl glass-panel p-4 space-y-3 hover:border-indigo-400/40 transition-colors"
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className="p-2 rounded-xl bg-indigo-500/15 text-indigo-500 dark:text-cyan-400 shrink-0">
@@ -407,7 +457,7 @@ export function DashboardPage() {
                       Refresh
                     </button>
                   </div>
-                </TiltCard>
+                </div>
               ))}
             </div>
           )}

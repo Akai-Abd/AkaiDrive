@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Clock, History, RefreshCw, ShieldAlert, Unlink, XCircle } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ConfirmModal } from '../components/Modal';
-import { TiltCard } from '../components/TiltCard';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
 import { formatBytes, formatRelativeTime } from '../lib/format';
@@ -372,7 +371,10 @@ export function StorageAccountsPage() {
                 ? Math.min(100, Math.round((acc.quotaUsedBytes / acc.quotaTotalBytes) * 100))
                 : 0;
             return (
-              <TiltCard key={acc.id} intensity={3} className="p-4 sm:p-5 space-y-3">
+              <div
+                key={acc.id}
+                className="rounded-2xl glass-panel p-4 sm:p-5 space-y-3 hover:border-indigo-400/40 transition-colors"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -476,13 +478,13 @@ export function StorageAccountsPage() {
                 )}
 
                 {expandedJobsId === acc.id && (
-                  <div className="pt-2 border-t border-slate-200/50 dark:border-slate-800/70 text-xs space-y-1">
-                    <div className="font-semibold text-slate-500">Recent Sync Jobs</div>
+                  <div className="pt-2 border-t border-zinc-200/60 dark:border-white/[0.07] text-xs space-y-1">
+                    <div className="font-semibold text-zinc-500">Recent Sync Jobs</div>
                     {(jobsByAccount[acc.id] || []).length === 0 ? (
-                      <p className="text-slate-400">No sync runs recorded yet.</p>
+                      <p className="text-zinc-400">No sync runs recorded yet.</p>
                     ) : (
                       (jobsByAccount[acc.id] || []).map((j) => (
-                        <div key={j.id} className="flex items-center justify-between text-slate-500">
+                        <div key={j.id} className="flex items-center justify-between text-zinc-500">
                           <span>
                             {formatRelativeTime(j.startedAt)} · {j.changesCount} change(s),{' '}
                             {j.errorsCount} error(s)
@@ -493,7 +495,7 @@ export function StorageAccountsPage() {
                     )}
                   </div>
                 )}
-              </TiltCard>
+              </div>
             );
           })
         )}
