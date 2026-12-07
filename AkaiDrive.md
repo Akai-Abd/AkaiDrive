@@ -1734,7 +1734,7 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 
 ---
 
-*Copyright &copy; 2026 **Abdurrahman**. All Rights Reserved.* • *Build By Abdurrahman*
+*Copyright &copy; 2026 **Abdurrahman**. All Rights Reserved.* • *Built by Abdurrahman*
 
 # **20. Open Product Decisions**
 

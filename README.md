@@ -183,11 +183,10 @@ npm run build       # @akaidrive/shared + Worker bundle + route-split SPA assets
 
 ## 📄 License
 
-Copyright &copy; 2026 **Abdurrahman**. **All Rights Reserved.**  
-See [LICENSE](LICENSE) for full terms.
+Copyright &copy; 2026 **Abdurrahman**. All rights reserved. See [LICENSE](LICENSE) for full terms.
 
 ---
 
 <div align="center">
-  <strong>Build By Abdurrahman</strong> &bull; All Rights Reserved &copy; 2026 Abdurrahman
+  Built by <a href="https://github.com/Akai-Abd"><strong>Abdurrahman</strong></a>
 </div>
