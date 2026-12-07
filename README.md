@@ -41,7 +41,7 @@
 | :--- | :--- |
 | 🧠 **Smart Upload Routing** | Automatic destination selection using **`most_available`**, **`round_robin`**, or **`priority`** policies, per-user reserve thresholds (`minFreeReserveBytes`), and live capacity reservations across concurrent uploads. |
 | ⚡ **Unlimited Chunked Streaming** | Browser slices files into **`16 MiB`** chunks (`256 KiB`-aligned) and streams them straight through Workers memory to Google Drive Resumable Uploads (`MAX_UPLOAD_SIZE=0`), bypassing Cloudflare's 100 MB per-request cap with automatic transient retries. |
-| 📂 **Virtual File & Folder Mesh** | Nested virtual folders across underlying Google Drives, search & filter (name, MIME, extension, size, date, account), inline media/code/PDF previews, HTTP Range streaming, bulk move/trash/restore/delete, and Recycle Bin auto-purge. |
+| 📂 **Virtual File & Folder Mesh** | Nested virtual folders across underlying Google Drives, search & filter (name, MIME, extension, size, date, account), type-coded file icons, inline media/code/PDF previews, HTTP Range streaming, `⌘K` command palette, bulk move/trash/restore/delete, and Recycle Bin auto-purge. |
 | 🔐 **Security & Auth** | Email/password (`PBKDF2-SHA256`), **Google OAuth** sign-in, encrypted OAuth refresh tokens (**`AES-256-GCM`**), HTTP-only `SameSite=Lax` sessions, CSRF Origin enforcement, and Cloudflare Cache API rate limiting (`429`). |
 | 🤝 **Sharing & RBAC** | Public share links (optional password protection, expiration, download toggles), private user folder/file permissions (`viewer` / `editor` with recursive inheritance), admin user management, and Google Drive access approvals. |
 | 🛠️ **Developer Upload API** | Scoped bearer API keys (`akd_live_...`, SHA-256 hashed) with **`POST /api/v1/uploads`** for automated scripts and backups. |
@@ -88,11 +88,11 @@ sequenceDiagram
 
 ## 🧰 Tech Stack
 
-- **Frontend (`apps/web`)**: React 18, TypeScript, Vite 7, Tailwind CSS v4, React Router 7 (route-level code splitting), Framer Motion, Lucide Icons, Three.js / `@react-three/fiber` (Dashboard 3D Storage Core).
-- **Backend & Edge Runtime (`apps/api`)**: Hono 4, Zod validation, WebCrypto (`PBKDF2`, `AES-256-GCM`, `HMAC-SHA256`, `SHA-256`), Cloudflare Workers + Workers Static Assets + Cron Triggers.
-- **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`14` tables).
+- **Frontend (`apps/web`)**: React 18, TypeScript, Vite 7, Tailwind CSS v4, React Router 7 (route-level code splitting), Framer Motion, Lucide Icons — minimalist zinc glass/bento UI with a static radial aurora backdrop, sticky top utility bar, `⌘K` command palette, Bento capacity summary, type-coded file badges, and hover-revealed card actions.
+- **Backend & Edge Runtime (`apps/api`)**: Hono 4, Zod validation, WebCrypto (`PBKDF2`, `AES-256-GCM`, `HMAC-SHA256`, `SHA-256`), Cloudflare Workers + Workers Static Assets + Cron Triggers (`*/15 * * * *`).
+- **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`14` tables: `users`, `sessions`, `password_reset_tokens`, `settings`, `storage_accounts`, `routing_state`, `folders`, `files`, `uploads`, `api_keys`, `shares`, `permissions`, `activities`, `sync_jobs`).
 - **Shared Contract (`packages/shared`)**: Shared TypeScript domain types, preview MIME resolvers, and helpers.
-- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (8 test suites / 36 unit & integration tests), Miniflare `workerd` E2E verification.
+- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`9` test suites / `41` unit & integration tests).
 
 ---
 
@@ -101,13 +101,13 @@ sequenceDiagram
 ```text
 AkaiDrive/
 ├── apps/
-│   ├── api/                 # Hono API, D1 schema/migrations, routing/sync/upload services & tests
-│   └── web/                 # React SPA, cloudflare.config.ts, Vite build & public assets
+│   ├── api/                 # Hono API, D1 schema/migrations (14 tables), routing/sync/upload services & Vitest tests
+│   └── web/                 # React SPA (12 pages), cloudflare.config.ts, Vite build & public assets
 ├── packages/
 │   └── shared/              # Shared TypeScript types and MIME/preview utilities
 ├── AkaiDrive.md             # Full Product Requirements & Architecture Specification
 ├── LICENSE                  # All Rights Reserved — Abdurrahman
-└── package.json             # npm workspaces scripts (dev, build, deploy, test, typecheck)
+└── package.json             # npm workspaces scripts (dev, build, deploy, test, typecheck, db:*)
 ```
 
 ---
@@ -124,8 +124,9 @@ npm --workspace=@akaidrive/shared run build
 ### 2. Local Development (`cf dev`)
 
 ```bash
-cp .dev.vars.example apps/web/.dev.vars
-# Fill SESSION_SECRET, ENCRYPTION_KEY (64-char hex), GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
+cp apps/web/.dev.vars.example apps/web/.dev.vars
+# Set required SESSION_SECRET (>=16 chars) and ENCRYPTION_KEY (64-char hex),
+# plus optional GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, MAIL_WEBHOOK_URL, MAIL_WEBHOOK_SECRET
 npm run db:migrate:local
 npm run dev
 ```
@@ -144,10 +145,12 @@ npm run dev
    ```bash
    npm run db:migrate:remote -- <D1_DATABASE_ID>
    ```
-4. Upload secrets via a secrets JSON file (`SESSION_SECRET`, `ENCRYPTION_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MAIL_WEBHOOK_URL`, `MAIL_WEBHOOK_SECRET`) and deploy:
+4. Upload secrets (`SESSION_SECRET`, `ENCRYPTION_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MAIL_WEBHOOK_URL`, `MAIL_WEBHOOK_SECRET`) on first setup and deploy:
    ```bash
    npm run typecheck && npm test
    cd apps/web && npx cf deploy --secrets-file <path-to-secrets.json>
+   # Subsequent deploys once secrets are set:
+   npm run deploy
    ```
 
 ---
@@ -156,8 +159,10 @@ npm run dev
 
 | Endpoint Group | Purpose |
 | :--- | :--- |
-| `/api/auth/*` | Register, login, logout, session `/me`, Google OAuth `/google/start` & `/callback`, email verify, password reset |
-| `/api/storage-accounts/*` | Request Drive access, list accounts, test connection, refresh quota, Drive sync & job history |
+| `/api/health` | Worker health check |
+| `/api/auth/*` | Register, login, logout, session `/me`, `/public-config`, Google OAuth `/google/start` & `/callback`, email verify, password reset, user preferences |
+| `/api/dashboard` & `/api/activities` | Pool overview, per-account utilization, recent files, activity feed & clearing |
+| `/api/storage-accounts/*` | Request Drive access, list/update/disconnect accounts, test connection, refresh quota, Drive sync & job history |
 | `/api/uploads/*` | `init`, chunked `PUT /:id/chunk` (`16 MiB` slices), `stream`, `cancel`, `retry` |
 | `/api/files/*` & `/api/folders/*` | Paginated search/filtering, Range downloads/previews, bulk actions, trash/restore, conflict resolution |
 | `/api/shares/*` & `/api/public/shares/:token` | Password-locked or open public links, private folder permissions, shared browser |
@@ -170,8 +175,8 @@ npm run dev
 
 ```bash
 npm run typecheck   # TypeScript checks across @akaidrive/shared, @akaidrive/api, @akaidrive/web
-npm test            # Vitest suite (8 files, 36 tests)
-npm run build       # Worker bundle + route-split SPA assets
+npm test            # Vitest suite (9 files, 41 tests)
+npm run build       # @akaidrive/shared + Worker bundle + route-split SPA assets
 ```
 
 ---

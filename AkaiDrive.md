@@ -15,14 +15,15 @@ Connect multiple Google Drive accounts into one intelligent storage platform.
 | Product name         | AkaiDrive                                        |
 | Product category     | Cloud Storage Management                         |
 | Document type        | Product & Technical Architecture Specification   |
-| Version              | 2.0 (Cloudflare Workers + D1 Production Release) |
+| Version              | 2.1 (Cloudflare Workers + D1 Production Release) |
 | Status               | Implemented & Deployed (`https://cloudex.eu.cc`) |
-| Target platform      | Web application (SPA + Edge API)                 |
+| Target platform      | Web application (React 18 SPA + Hono Edge API)   |
 | Deployment           | Cloudflare Workers + Static Assets + D1 + Cron   |
 | Primary audience     | Individuals, developers, small teams             |
 | Storage integrations | Google Drive (`drive.file` OAuth scope)          |
 | Authentication       | Email/password (`PBKDF2`), Google OAuth          |
 | Architecture         | Zero-disk 16 MiB chunked edge streaming          |
+| UI Design System     | Minimalist zinc glass/bento UI (`Tailwind v4`)   |
 | Primary objective    | Unified storage management                       |
 
 # **1. Executive Summary**
@@ -356,22 +357,15 @@ When disabled:
 - Existing users can still log in.
 - Administrators can still manage users.
 
-### **FR-AUTH-005: Role Management**
+### **FR-AUTH-005: Role Management (Implemented)**
 
-The application must provide a CLI command:
+Administrators manage user roles (`admin` / `user`), Drive access approvals, and user removals through **Settings → Admin** (`PATCH /api/admin/users/:id/role`, `PATCH /api/admin/users/:id/drive-access`, `DELETE /api/admin/users/:id`).
 
-```
-npm run user:set-role -- <email> <admin|user>
-```
+Requirements:
 
-The command must validate:
-
-- User existence.
-- Valid role.
-- Permission to execute.
-- Successful role update.
-
-On existing installations, migration logic must promote the oldest account to administrator if no administrator exists.
+- Validate user existence and target role (`admin` | `user`).
+- Prevent administrators from demoting or removing themselves.
+- Ensure at least one administrator remains active.
 
 ## **6.2 Storage Provider Management**
 
@@ -1125,73 +1119,48 @@ Requirements:
 
 Administrators can configure the number of days trashed files remain recoverable before permanent deletion.
 
-# **7. User Experience and Interface Requirements**
+# **7. User Experience and Interface Requirements (Implemented)**
 
 ## **7.1 Application Navigation**
 
-The application must provide a consistent sidebar navigation structure.
+Authenticated routes share a persistent shell (`Layout.tsx`) with a floating glassmorphic sidebar, a sticky top utility bar (active route title, `⌘K` Command Palette search trigger, Light/Dark theme toggle), a sidebar footer with user info and logout, and a bottom-right floating Upload Dock (`UploadContext`):
 
-**AkaiDrive**
+- `Dashboard` (`/`)
+- `My Files` (`/files`)
+- `Shared` (`/shared`)
+- `Recycle Bin` (`/recycle-bin`)
+- `Google Drives` (`/storage`)
+- `Activity` (`/activity`)
+- `API Keys` (`/api-keys`)
+- `Settings` (`/settings`)
 
-&#x20;Dashboard
-
-&#x20;My Files
-
-&#x20;Folders
-
-&#x20;Shared
-
-&#x20;Recycle Bin
-
-&#x20;Storage Accounts
-
-&#x20;Activity
-
-&#x20;API Keys
-
-&#x20;Settings
-
-&#x20;User Profile
-
-Conceptual navigation structure.
+Standalone public/legal routes: `/login`, `/reset-password`, `/s/:token`, `/embed/:token`, `/privacy`, and `/terms`.
 
 ## **7.2 Dashboard Layout**
 
-The dashboard should contain:
+The dashboard (`DashboardPage.tsx`) uses a responsive Bento layout:
 
-1. Storage overview.
-2. Provider quota cards.
-3. Storage utilization chart.
-4. Upload activity.
-5. Recent files.
-6. Quick upload action.
-7. Provider health indicators.
+1. Bento Hero: Quick Upload dropzone (drag-and-drop or file picker) paired with a live `Pool Capacity` summary card and segmented multi-account storage bar.
+2. 4-column Bento KPI grid (`Known Capacity`, `Known Available`, `Managed Files`, `Google Drives`) with `tabular-nums`.
+3. `Storage Utilization` SVG donut chart paired with connected Google Drive account cards (per-account quota bar, status badge, freshness timestamp, and manual Refresh).
+4. `Recent Files` (inline preview trigger) and `Recent Activity` summary cards.
 
 ## **7.3 File Manager Layout**
 
-The file manager should contain:
+The file manager (`FilesPage.tsx`) includes:
 
-- Top navigation and search.
-- Breadcrumb navigation.
-- Upload button.
-- New folder button.
-- View toggle.
-- Filter controls.
-- File list or grid.
-- Context menus.
-- Bottom-right upload progress panel.
+- Sticky top utility bar (`⌘K` global search) and breadcrumb navigation.
+- Upload destination selector (`Auto-route (policy)` or specific Drive account), `New Folder`, and `Upload` buttons, plus drag-and-drop and clipboard image paste (`Ctrl+V`).
+- Unified glass pill bar combining search, file type filter, Drive account filter, sort selector, and List/Grid view toggle.
+- Type-coded file icons (`getFileVisual` for image, video, audio, PDF, spreadsheet, archive, code/text, generic) across both List and Grid views.
+- Hover/focus-revealed secondary card actions on desktop (always visible on touch devices), bulk selection toolbar, server-side pagination, preview modal, share modal, and bottom-right upload dock.
 
 ## **7.4 Design Principles**
 
-- Clean and minimal.
-- Desktop-first, responsive on mobile.
-- Familiar file-manager interactions.
-- Consistent iconography.
-- Clear error messages.
-- Accessible color contrast.
-- Keyboard navigation.
-- Dark and light themes.
-- No unnecessary interface complexity.
+- Minimalist zinc glass/bento surfaces (`bg-zinc-50 dark:bg-[#09090b]`) with hairline borders and a static radial aurora backdrop (no continuous GPU blur loops or 3D tilt/WebGL overhead).
+- Restrained indigo-to-cyan accents reserved for primary CTAs, active nav pills, and progress indicators.
+- Desktop-first, responsive on mobile (`100dvh` drawers, zero horizontal overflow).
+- Accessible color contrast, focus-visible keyboard navigation, `prefers-reduced-motion` support, and Light/Dark theme persistence.
 
 # **8. System Architecture Requirements (Implemented)**
 
@@ -1751,16 +1720,16 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 
 | Area               | Implemented Choice                                       |
 | ------------------ | -------------------------------------------------------- |
-| Frontend           | React 18, TypeScript 5.7, Vite 7, Tailwind CSS v4        |
-| Backend / Edge API | Hono 4 on Cloudflare Workers (`compatibilityDate: 2026-11-27`) |
-| Database & ORM     | Cloudflare D1 (SQLite) + Drizzle ORM 0.38                |
+| Frontend           | React 18, TypeScript 5.7, Vite 7, Tailwind CSS v4, React Router 7, Framer Motion, Lucide Icons (Zinc Glass/Bento UI) |
+| Backend / Edge API | Hono 4 on Cloudflare Workers (`compatibilityDate: 2026-11-27`, `nodejs_compat`) |
+| Database & ORM     | Cloudflare D1 (SQLite, 14 tables) + Drizzle ORM 0.38     |
 | Background Jobs    | Cloudflare Cron Trigger (`*/15 * * * *`)                 |
 | Authentication     | HttpOnly Sessions, PBKDF2-SHA256 (`10,000` iter), Google OAuth |
 | Cryptography       | WebCrypto (`AES-256-GCM`, `HMAC-SHA256`, `SHA-256`)      |
 | Email Delivery     | HTTPS Webhook -> Google Apps Script (`MailApp`)          |
 | Streaming Uploads  | Client `16 MiB` sequential chunks (`PUT /api/uploads/:id/chunk`) |
 | Rate Limiting      | Cloudflare Cache API per-IP sliding/fixed windows        |
-| Testing            | Vitest 2 (8 suites / 36 tests) + Miniflare `workerd` E2E |
+| Testing            | Vitest 2 (9 test suites / 41 unit & integration tests)   |
 | Legal & Branding   | Public `/privacy`, `/terms`, `/logo.png`, Verified GCP Brand |
 
 ---
