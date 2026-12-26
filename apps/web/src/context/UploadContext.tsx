@@ -65,7 +65,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       cancelledRef.current.delete(task.localId);
       const controller = new AbortController();
       abortMap.current.set(task.localId, controller);
-      let lastDestinationName = task.destinationName;
+      let lastDestinationName: string | undefined;
 
       updateTask(task.localId, { status: 'preparing', error: undefined, uploadedBytes: 0, speedBps: 0 });
       try {
@@ -99,6 +99,8 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
             }
             if (progress.uploadId) {
               uploadIdMap.current.set(task.localId, progress.uploadId);
+            } else {
+              uploadIdMap.current.delete(task.localId);
             }
             const patch: Partial<UploadTask> = {
               uploadedBytes: progress.uploadedBytes,
@@ -203,12 +205,14 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       const nextTask = {
         ...target,
         uploadId: undefined,
+        destinationName: undefined,
         idempotencyKey: nextKey,
         status: 'queued' as const,
         error: undefined,
       };
       updateTask(localId, {
         uploadId: undefined,
+        destinationName: undefined,
         idempotencyKey: nextKey,
         status: 'queued',
         error: undefined,

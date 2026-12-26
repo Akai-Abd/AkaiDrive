@@ -8,6 +8,8 @@ const mockState = vi.hoisted(() => ({
   insertedUploads: [] as Array<Record<string, unknown>>,
   initUploadError: null as Error | null,
   uploadChunkError: null as Error | null,
+  uploadChunkResult: null as Record<string, unknown> | null,
+  insertError: null as Error | null,
   abortUploadCalls: 0,
   getQuotaCalls: 0,
   quotaResponse: {
@@ -38,6 +40,24 @@ vi.mock('../db/index.js', () => {
     select: vi.fn(() => makeChain(mockState.selectQueue.shift() ?? [])),
     insert: vi.fn(() => ({
       values: vi.fn((vals: Record<string, unknown>) => {
+        if (mockState.insertError) {
+          const err = mockState.insertError;
+          return {
+            returning: vi.fn(async () => {
+              throw err;
+            }),
+            onConflictDoNothing: vi.fn(() => ({
+              returning: vi.fn(async () => {
+                throw err;
+              }),
+            })),
+            onConflictDoUpdate: vi.fn(async () => {
+              throw err;
+            }),
+            then: (_resolve: (v: unknown[]) => void, reject?: (e: unknown) => void) =>
+              Promise.reject(err).then(_resolve, reject),
+          };
+        }
         const created = {
           id: '33333333-3333-4333-8333-333333333333',
           createdAt: new Date('2026-01-01T00:00:00Z'),
@@ -47,6 +67,9 @@ vi.mock('../db/index.js', () => {
         mockState.insertedUploads.push(created);
         return {
           returning: vi.fn(async () => [created]),
+          onConflictDoNothing: vi.fn(() => ({
+            returning: vi.fn(async () => [created]),
+          })),
           onConflictDoUpdate: vi.fn(async () => [created]),
           then: (resolve: (v: unknown[]) => void) => Promise.resolve([created]).then(resolve),
         };
@@ -105,7 +128,7 @@ vi.mock('../providers/factory.js', () => ({
     }),
     uploadChunk: vi.fn(async () => {
       if (mockState.uploadChunkError) throw mockState.uploadChunkError;
-      return {};
+      return mockState.uploadChunkResult ?? {};
     }),
     completeUpload: vi.fn(),
     abortUpload: vi.fn(async () => {
@@ -120,7 +143,13 @@ vi.mock('../providers/factory.js', () => ({
 
 import { buildApp } from '../app.js';
 import { reserveDestinationAndCreateUpload, RoutingError } from '../services/routing.js';
-import { initiateUpload, isFailoverEligibleError } from '../services/uploads.js';
+import {
+  cancelUpload,
+  getFailoverReason,
+  initiateUpload,
+  isFailoverEligibleError,
+  processUploadChunk,
+} from '../services/uploads.js';
 
 const USER_ID = '11111111-1111-4111-8111-111111111111';
 const ACC_A_ID = '22222222-2222-4222-8222-222222222221';
@@ -178,6 +207,8 @@ describe('Upload provider failover', () => {
     mockState.insertedUploads = [];
     mockState.initUploadError = null;
     mockState.uploadChunkError = null;
+    mockState.uploadChunkResult = null;
+    mockState.insertError = null;
     mockState.abortUploadCalls = 0;
     mockState.getQuotaCalls = 0;
   });
@@ -468,5 +499,122 @@ describe('Upload provider failover', () => {
       },
     });
     expect(mockState.abortUploadCalls).toBe(0);
+  });
+
+  it('should reject loose 401 substrings and per-minute quotaExceeded while matching real errors', () => {
+    expect(isFailoverEligibleError(new Error('Drive uploadChunk failed (400): offset 401 bytes invalid'))).toBe(
+      false,
+    );
+    expect(getFailoverReason(new Error('Drive uploadChunk failed (400): offset 401 bytes invalid'))).toBe(
+      null,
+    );
+    expect(isFailoverEligibleError(new Error('Drive initUpload failed (403): quotaExceeded'))).toBe(false);
+    expect(getFailoverReason(new Error('Drive initUpload failed (403): quotaExceeded'))).toBe(null);
+
+    expect(getFailoverReason(new Error('Drive uploadChunk failed (403): storageQuotaExceeded'))).toBe(
+      'quota',
+    );
+    expect(isFailoverEligibleError(new Error('Drive uploadChunk failed (403): storageQuotaExceeded'))).toBe(
+      true,
+    );
+    expect(getFailoverReason(new Error('Drive initUpload failed (401): Unauthorized'))).toBe('auth_expired');
+    expect(isFailoverEligibleError(new Error('Drive initUpload failed (401): Unauthorized'))).toBe(true);
+  });
+
+  it('should not abort or overwrite status when cancelUpload is called on an already-failed upload', async () => {
+    mockState.selectQueue = [
+      [
+        {
+          id: UPLOAD_ID,
+          userId: USER_ID,
+          storageAccountId: ACC_A_ID,
+          providerUploadId: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=abc',
+          providerKey: null,
+          status: 'failed',
+        },
+      ],
+    ];
+
+    await cancelUpload(UPLOAD_ID, USER_ID);
+
+    expect(mockState.abortUploadCalls).toBe(0);
+    expect(mockState.uploadUpdates).toHaveLength(0);
+  });
+
+  it('should ignore excludeAccountIds when manualAccountId is specified', async () => {
+    mockState.selectQueue = [
+      [makeAccount(ACC_A_ID, 'Drive A', 10_000), makeAccount(ACC_B_ID, 'Drive B', 6_000)],
+      [],
+      [],
+      [{ totalReserved: 1_000 }],
+    ];
+
+    const res = await reserveDestinationAndCreateUpload({
+      userId: USER_ID,
+      folderId: null,
+      fileName: 'pinned.pdf',
+      mimeType: 'application/pdf',
+      expectedSizeBytes: 1_000,
+      policy: 'most_available',
+      minFreeReserveBytes: 0,
+      manualAccountId: ACC_A_ID,
+      excludeAccountIds: [ACC_A_ID],
+    });
+
+    expect(res.account.id).toBe(ACC_A_ID);
+  });
+
+  it('should leave upload in RECONCILIATION_PENDING when error occurs after completedMeta is set', async () => {
+    const uploadRow = {
+      id: UPLOAD_ID,
+      userId: USER_ID,
+      folderId: null,
+      storageAccountId: ACC_A_ID,
+      fileName: 'report.pdf',
+      mimeType: 'application/pdf',
+      expectedSizeBytes: 100,
+      uploadedBytes: 0,
+      reservedBytes: 100,
+      providerUploadId: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=abc',
+      providerKey: null,
+      partsJson: [],
+      status: 'queued',
+      fileId: null,
+      expiresAt: new Date(Date.now() + 3600_000),
+    };
+    const accountA = makeAccount(ACC_A_ID, 'Drive A', 10_000);
+
+    mockState.uploadChunkResult = {
+      completedProviderFile: {
+        providerFileId: 'drive-file-99',
+        name: 'report.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 100,
+      },
+    };
+    mockState.insertError = new Error('D1 transient failure');
+    mockState.selectQueue = [
+      [uploadRow], // existing upload
+      [accountA], // storage account
+      [uploadRow], // finalizeUploadRecord: current upload
+      [], // finalizeUploadRecord: existingByProvider
+    ];
+
+    await expect(
+      processUploadChunk({
+        uploadId: UPLOAD_ID,
+        userId: USER_ID,
+        startByte: 0,
+        chunk: new Uint8Array(100),
+        chunkLength: 100,
+        isFinal: true,
+        allowFailover: true,
+      }),
+    ).rejects.toThrow('D1 transient failure');
+
+    expect(mockState.abortUploadCalls).toBe(0);
+    expect(mockState.uploadUpdates).toContainEqual(
+      expect.objectContaining({ status: 'processing', errorCode: 'RECONCILIATION_PENDING' }),
+    );
   });
 });

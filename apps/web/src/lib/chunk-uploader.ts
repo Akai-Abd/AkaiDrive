@@ -255,9 +255,17 @@ export async function uploadFileInChunks(
             input.signal.addEventListener('abort', onAbort, { once: true });
             xhr.open('PUT', input.chunkUrl(initData.uploadId), true);
             xhr.withCredentials = withCredentials;
+            const reservedHeaders = new Set([
+              'content-type',
+              'x-chunk-start',
+              'x-chunk-final',
+              'x-allow-failover',
+            ]);
             if (input.headers) {
               for (const [key, value] of Object.entries(input.headers)) {
-                xhr.setRequestHeader(key, value);
+                if (!reservedHeaders.has(key.toLowerCase())) {
+                  xhr.setRequestHeader(key, value);
+                }
               }
             }
             xhr.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -328,7 +336,12 @@ export async function uploadFileInChunks(
               reject(new Error('ABORTED'));
             };
 
-            xhr.send(slice);
+            try {
+              xhr.send(slice);
+            } catch (err) {
+              cleanup();
+              reject(err);
+            }
           });
 
         let chunkResult: { file?: unknown } | undefined;
@@ -363,7 +376,7 @@ export async function uploadFileInChunks(
         failover &&
         !excludeAccountIds.includes(failover.failedAccountId)
       ) {
-        if (input.cancelUrl) {
+        if (input.cancelUrl && failover.reason === 'provider_error') {
           await fetch(input.cancelUrl(initData.uploadId), {
             method: 'POST',
             credentials: withCredentials ? 'include' : 'omit',

@@ -24,10 +24,10 @@ export function getFailoverReason(err: unknown): FailoverReason | null {
   if (!message || message === 'FILE_TOO_LARGE') {
     return null;
   }
-  if (/storageQuotaExceeded|quotaExceeded|insufficientStorage/i.test(message)) {
+  if (/storageQuotaExceeded|insufficientStorage|insufficient\s+storage/i.test(message)) {
     return 'quota';
   }
-  if (/\b401\b|invalid_grant|invalid credentials|unauthenticated/i.test(message)) {
+  if (/\(401\)|\b401\s+unauthorized\b|invalid_grant|invalid credentials|unauthenticated/i.test(message)) {
     return 'auth_expired';
   }
   if (/\((500|502|503|504)\)|Service Unavailable|Backend Error/i.test(message)) {
@@ -620,7 +620,13 @@ export async function cancelUpload(uploadId: string, userId: string): Promise<vo
     .limit(1);
 
   if (!upload) throw new Error('Upload not found');
-  if (upload.status === 'completed') return;
+  if (
+    upload.status === 'completed' ||
+    upload.status === 'failed' ||
+    upload.status === 'cancelled'
+  ) {
+    return;
+  }
 
   if (upload.providerUploadId) {
     const [account] = await db
