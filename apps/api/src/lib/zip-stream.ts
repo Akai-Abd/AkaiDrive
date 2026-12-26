@@ -100,11 +100,12 @@ export function sanitizeZipDownloadFilename(rawName: string, fallback = 'downloa
 
 export function buildZipResponseHeaders(rawArchiveName: string): Headers {
   const fileName = sanitizeZipDownloadFilename(rawArchiveName);
+  const asciiFallback = fileName.replace(/[^\x20-\x7e]/g, '_');
   const headers = new Headers();
   headers.set('Content-Type', 'application/zip');
   headers.set(
     'Content-Disposition',
-    `attachment; filename="${fileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
   );
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Cache-Control', 'no-store');

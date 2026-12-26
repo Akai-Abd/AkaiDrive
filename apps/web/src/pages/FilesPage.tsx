@@ -620,10 +620,18 @@ export function FilesPage() {
       if (items.length === 0) return;
       setFolderUploadBusy(true);
       try {
+        const normalizeDirPath = (raw: string) =>
+          raw
+            .replace(/\\/g, '/')
+            .split('/')
+            .map((seg) => seg.trim())
+            .filter(Boolean)
+            .join('/');
+
         const uniqueDirs = Array.from(
           new Set(
             items
-              .map((item) => item.dirPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+              .map((item) => normalizeDirPath(item.dirPath))
               .filter(Boolean),
           ),
         );
@@ -646,7 +654,7 @@ export function FilesPage() {
 
         const grouped = new Map<string | null, File[]>();
         for (const item of items) {
-          const normalizedDir = item.dirPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          const normalizedDir = normalizeDirPath(item.dirPath);
           const targetFolderId = normalizedDir
             ? (pathToFolderId[normalizedDir] ?? currentFolderId)
             : currentFolderId;

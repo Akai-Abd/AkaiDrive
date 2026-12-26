@@ -332,6 +332,16 @@ export async function refundShareUploadBudget(
     .where(eq(shares.id, shareId));
 }
 
+export const D1_IN_CHUNK_SIZE = 50;
+
+export function chunkIds<T>(ids: T[], size = D1_IN_CHUNK_SIZE): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    chunks.push(ids.slice(i, i + size));
+  }
+  return chunks;
+}
+
 export interface ZipPlanItem {
   entryPath: string;
   file: typeof files.$inferSelect;
@@ -373,11 +383,16 @@ export async function validateAndHydrateZipItems(
   }
 
   const accountIds = Array.from(new Set(entries.map((e) => e.file.storageAccountId)));
-  const accountRows =
-    accountIds.length > 0
-      ? await db.select().from(storageAccounts).where(inArray(storageAccounts.id, accountIds))
-      : [];
-  const accountMap = new Map(accountRows.map((a) => [a.id, a]));
+  const accountMap = new Map<string, typeof storageAccounts.$inferSelect>();
+  for (const idBatch of chunkIds(accountIds)) {
+    const accountRows = await db
+      .select()
+      .from(storageAccounts)
+      .where(inArray(storageAccounts.id, idBatch));
+    for (const account of accountRows) {
+      accountMap.set(account.id, account);
+    }
+  }
 
   const items: ZipPlanItem[] = [];
   for (const entry of entries) {
@@ -430,10 +445,17 @@ export async function collectFolderZipPlan(
   }
 
   const folderIds = Array.from(pathByFolderId.keys());
-  const folderFiles = await db
-    .select()
-    .from(files)
-    .where(and(inArray(files.folderId, folderIds), eq(files.status, 'active')));
+  const folderFiles: Array<typeof files.$inferSelect> = [];
+  for (const idBatch of chunkIds(folderIds)) {
+    const batchRows = await db
+      .select()
+      .from(files)
+      .where(and(inArray(files.folderId, idBatch), eq(files.status, 'active')));
+    folderFiles.push(...batchRows);
+    if (folderFiles.length > MAX_ZIP_FILES) {
+      break;
+    }
+  }
 
   const entries = folderFiles.map((file) => {
     const dir = file.folderId ? (pathByFolderId.get(file.folderId) ?? '') : '';

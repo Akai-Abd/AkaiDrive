@@ -782,7 +782,13 @@ export function registerSharesRoutes(app: AppHono): void {
       const [targetFolder] = await db
         .select({ id: folders.id, userId: folders.userId, name: folders.name })
         .from(folders)
-        .where(and(eq(folders.id, targetFolderId), isNull(folders.deletedAt)))
+        .where(
+          and(
+            eq(folders.id, targetFolderId),
+            eq(folders.userId, share.ownerId),
+            isNull(folders.deletedAt),
+          ),
+        )
         .limit(1);
 
       if (!targetFolder) {
@@ -808,13 +814,24 @@ export function registerSharesRoutes(app: AppHono): void {
         );
       }
 
-      const entries = plan.items.map((item) => ({
+      let firstEntryOpened = false;
+      let refunded = false;
+      const entries = plan.items.map((item, idx) => ({
         path: item.entryPath,
         modifiedAt: item.file.updatedAt,
         openStream: async () => {
-          const adapter = await createProviderAdapter(item.account);
-          const result = await adapter.download(item.file.providerFileId, undefined, c.req.raw.signal);
-          return result.stream;
+          try {
+            const adapter = await createProviderAdapter(item.account);
+            const result = await adapter.download(item.file.providerFileId, undefined, c.req.raw.signal);
+            if (idx === 0) firstEntryOpened = true;
+            return result.stream;
+          } catch (err) {
+            if (!firstEntryOpened && !refunded) {
+              refunded = true;
+              await refundShareDownload(share.id, db).catch(() => undefined);
+            }
+            throw err;
+          }
         },
       }));
 

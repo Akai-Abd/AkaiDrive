@@ -32,6 +32,7 @@ import { isAuthExpiredError } from '../services/google-oauth.js';
 import { getRecycleRetentionDays } from '../services/settings.js';
 import {
   buildFileStreamResponse,
+  chunkIds,
   collectFolderZipPlan,
   getUserAccessForFile,
   getUserAccessForFolder,
@@ -235,7 +236,13 @@ export function registerFileRoutes(app: AppHono): void {
       const segments: string[] = [];
       for (const seg of rawSegments) {
         const trimmed = seg.trim();
-        if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.length > 120) {
+        if (
+          !trimmed ||
+          trimmed === '.' ||
+          trimmed === '..' ||
+          trimmed.length > 120 ||
+          windowsDriveRe.test(trimmed)
+        ) {
           return c.json(
             { success: false, error: { code: 'VALIDATION_ERROR', message: `Invalid folder segment: "${seg}"` } },
             400,
@@ -738,7 +745,7 @@ export function registerFileRoutes(app: AppHono): void {
 
   app.post('/api/files/download-zip', async (c) => {
     const schema = z.object({
-      fileIds: z.array(z.string().uuid()).min(1),
+      fileIds: z.array(z.string().uuid()).min(1).max(1000),
     });
     const parsed = schema.safeParse(await parseJsonBody(c));
     if (!parsed.success) {
@@ -767,7 +774,11 @@ export function registerFileRoutes(app: AppHono): void {
 
     const db = getDb();
     const userId = c.get('authUser')!.id;
-    const fileRows = await db.select().from(files).where(inArray(files.id, uniqueIds));
+    const fileRows: Array<typeof files.$inferSelect> = [];
+    for (const idBatch of chunkIds(uniqueIds)) {
+      const batchRows = await db.select().from(files).where(inArray(files.id, idBatch));
+      fileRows.push(...batchRows);
+    }
 
     const accessibleEntries: Array<{ entryPath: string; file: typeof files.$inferSelect }> = [];
     let deniedDownloadCount = 0;

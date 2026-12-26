@@ -7,6 +7,7 @@ import { sha256Hex } from '../lib/crypto.js';
 import {
   MAX_ZIP_FILES,
   MAX_ZIP_TOTAL_BYTES,
+  buildZipResponseHeaders,
   crc32Update,
   createZipStoreStream,
   sanitizeZipEntryPath,
@@ -247,6 +248,8 @@ const mockState = vi.hoisted(() => ({
   permissions: [] as Array<Record<string, unknown>>,
   downloadPayloads: new Map<string, Uint8Array>(),
   downloadCalls: [] as string[],
+  downloadErrors: new Map<string, Error>(),
+  inParamCounts: [] as number[],
 }));
 
 let nextUuidCounter = 1;
@@ -397,6 +400,11 @@ function createMockDb() {
           const compiled = dialect.sqlToQuery(expr);
           whereSql = compiled.sql;
           params = compiled.params;
+          const inMatches = compiled.sql.match(/"[^"]+"\s+in\s*\(([^)]*)\)/gi) ?? [];
+          for (const m of inMatches) {
+            const count = (m.match(/\?/g) ?? []).length;
+            mockState.inParamCounts.push(count);
+          }
           return chain;
         }),
         orderBy: vi.fn(() => chain),
@@ -500,6 +508,10 @@ vi.mock('../providers/factory.js', () => ({
   createProviderAdapter: vi.fn(async () => ({
     download: vi.fn(async (providerFileId: string) => {
       mockState.downloadCalls.push(providerFileId);
+      const injectedErr = mockState.downloadErrors.get(providerFileId);
+      if (injectedErr) {
+        throw injectedErr;
+      }
       const data = mockState.downloadPayloads.get(providerFileId) ?? encoder.encode(`data:${providerFileId}`);
       return {
         status: 200,
@@ -626,6 +638,8 @@ describe('ZIP store streaming & ensure-path', () => {
       ['drv-2', encoder.encode('# spec notes')],
     ]);
     mockState.downloadCalls = [];
+    mockState.downloadErrors = new Map();
+    mockState.inParamCounts = [];
   });
 
   it('should compute standard IEEE 802.3 CRC-32 across single and multiple chunks', () => {
@@ -756,6 +770,7 @@ describe('ZIP store streaming & ensure-path', () => {
       '/absolute/path',
       '\\absolute\\path',
       'C:/Windows/System32',
+      ' C:/Windows/System32',
       'docs//empty',
       'docs/',
       'docs/bad\0name',
@@ -951,5 +966,147 @@ describe('ZIP store streaming & ensure-path', () => {
     expect(oversizedRes.status).toBe(413);
     expect(oversizedShare.accessCount).toBe(0);
     expect(mockState.downloadCalls).toHaveLength(0);
+  });
+
+  it('should handle non-ASCII archive names in buildZipResponseHeaders without throwing', () => {
+    const headers = buildZipResponseHeaders('日本語-Photos');
+    expect(headers.get('content-type')).toBe('application/zip');
+    const disp = headers.get('content-disposition') ?? '';
+    expect(disp).toContain('filename="___-Photos.zip"');
+    expect(disp).toContain(`filename*=UTF-8''${encodeURIComponent('日本語-Photos.zip')}`);
+    expect(headers.get('x-content-type-options')).toBe('nosniff');
+    expect(headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('should chunk D1 IN clauses to <= 60 parameters for 150 files and 120 folders', async () => {
+    const app = createApp();
+
+    // 150 selected files via POST /api/files/download-zip
+    const bulkFileIds: string[] = [];
+    for (let i = 0; i < 150; i += 1) {
+      const id = makeUuid();
+      bulkFileIds.push(id);
+      mockState.files.push({
+        id,
+        userId: USER_ID,
+        folderId: ROOT_FOLDER_ID,
+        storageAccountId: ACCOUNT_ID,
+        providerFileId: `drv-bulk-${i}`,
+        name: `bulk-${i}.txt`,
+        mimeType: 'text/plain',
+        extension: 'txt',
+        sizeBytes: 4,
+        status: 'active',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+    }
+
+    mockState.inParamCounts = [];
+    const bulkRes = await app.request('/api/files/download-zip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileIds: bulkFileIds }),
+    });
+    expect(bulkRes.status).toBe(200);
+    const parsedBulk = parseZipStore(new Uint8Array(await bulkRes.arrayBuffer()));
+    expect(parsedBulk.entries).toHaveLength(150);
+    expect(mockState.inParamCounts.length).toBeGreaterThanOrEqual(3);
+    for (const count of mockState.inParamCounts) {
+      expect(count).toBeLessThanOrEqual(60);
+    }
+
+    // 120 nested/sibling folders via GET /api/folders/:id/download
+    const treeRootId = makeUuid();
+    mockState.folders.push({
+      id: treeRootId,
+      userId: USER_ID,
+      parentId: null,
+      name: 'ManyFolders',
+      color: null,
+      icon: null,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    let parentId = treeRootId;
+    for (let i = 0; i < 120; i += 1) {
+      const fid = makeUuid();
+      // Mix siblings and nesting
+      const nextParent = i % 3 === 0 ? treeRootId : parentId;
+      mockState.folders.push({
+        id: fid,
+        userId: USER_ID,
+        parentId: nextParent,
+        name: `sub-${i}`,
+        color: null,
+        icon: null,
+        deletedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      parentId = fid;
+    }
+    mockState.files.push({
+      id: makeUuid(),
+      userId: USER_ID,
+      folderId: parentId,
+      storageAccountId: ACCOUNT_ID,
+      providerFileId: 'drv-deep',
+      name: 'deep.txt',
+      mimeType: 'text/plain',
+      extension: 'txt',
+      sizeBytes: 4,
+      status: 'active',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    mockState.inParamCounts = [];
+    const folderRes = await app.request(`/api/folders/${treeRootId}/download`);
+    expect(folderRes.status).toBe(200);
+    const parsedFolder = parseZipStore(new Uint8Array(await folderRes.arrayBuffer()));
+    expect(parsedFolder.entries).toHaveLength(1);
+    expect(mockState.inParamCounts.length).toBeGreaterThanOrEqual(3);
+    for (const count of mockState.inParamCounts) {
+      expect(count).toBeLessThanOrEqual(60);
+    }
+
+    // Over 1000 fileIds rejected with 400 VALIDATION_ERROR
+    const hugeIds = Array.from({ length: 1001 }, () => makeUuid());
+    const hugeRes = await app.request('/api/files/download-zip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileIds: hugeIds }),
+    });
+    expect(hugeRes.status).toBe(400);
+  });
+
+  it('should refund public share maxDownloads when the first entry openStream fails', async () => {
+    const app = createApp();
+    const shareId = makeUuid();
+    mockState.shares.push({
+      id: shareId,
+      ownerId: USER_ID,
+      fileId: null,
+      folderId: ROOT_FOLDER_ID,
+      tokenHash: await sha256Hex('tok_refund'),
+      tokenPrefix: 'tok_refund',
+      passwordHash: null,
+      allowDownload: true,
+      mode: 'view',
+      maxDownloads: 1,
+      accessCount: 0,
+      lastAccessedAt: null,
+      expiresAt: null,
+      isActive: true,
+    });
+    const shareRow = mockState.shares[0];
+
+    mockState.downloadErrors.set('drv-1', new Error('Drive temporarily unavailable'));
+    const res = await app.request('/api/public/shares/tok_refund/download-zip');
+    expect(res.status).toBe(200);
+    await expect(collectStream(res.body!)).rejects.toThrow('Drive temporarily unavailable');
+    expect(shareRow.accessCount).toBe(0);
   });
 });
