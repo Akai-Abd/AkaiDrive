@@ -1,5 +1,5 @@
 import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
-import { getEnv } from '../config/env.js';
+import { getEnv, scheduleBackground } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
 import { files, storageAccounts, uploads } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
@@ -14,11 +14,67 @@ import { getUserAccessForFolder } from './sharing.js';
 const GOOGLE_DRIVE_CHUNK_ALIGN_BYTES = 256 * 1024;
 const ACTIVE_UPLOAD_TTL_MS = 60 * 60 * 1000;
 
+export type FailoverReason = 'quota' | 'auth_expired' | 'provider_error';
+
+export function getFailoverReason(err: unknown): FailoverReason | null {
+  if (isAuthExpiredError(err)) {
+    return 'auth_expired';
+  }
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  if (!message || message === 'FILE_TOO_LARGE') {
+    return null;
+  }
+  if (/storageQuotaExceeded|quotaExceeded|insufficientStorage/i.test(message)) {
+    return 'quota';
+  }
+  if (/\b401\b|invalid_grant|invalid credentials|unauthenticated/i.test(message)) {
+    return 'auth_expired';
+  }
+  if (/\((500|502|503|504)\)|Service Unavailable|Backend Error/i.test(message)) {
+    return 'provider_error';
+  }
+  return null;
+}
+
+export function isFailoverEligibleError(err: unknown): boolean {
+  return getFailoverReason(err) !== null;
+}
+
+function scheduleQuotaRefresh(
+  db: Database,
+  account: typeof storageAccounts.$inferSelect,
+  adapter?: StorageProvider,
+): void {
+  const job = (async () => {
+    const resolvedAdapter = adapter ?? (await createProviderAdapter(account));
+    const quota = await resolvedAdapter.getQuota();
+    if (!quota.isKnown) return;
+    const now = new Date();
+    await db
+      .update(storageAccounts)
+      .set({
+        quotaTotalBytes: quota.totalBytes,
+        quotaUsedBytes: quota.usedBytes,
+        quotaAvailableBytes: quota.availableBytes,
+        quotaUpdatedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(storageAccounts.id, account.id));
+  })().catch((err) => {
+    console.error(
+      `Background quota refresh failed for storage account ${account.id}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  });
+  scheduleBackground(job);
+}
+
 export class UploadChunkError extends Error {
   constructor(
     public readonly statusCode: number,
     public readonly code: string,
     message: string,
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -34,6 +90,7 @@ export async function initiateUpload(input: {
   routingPolicy: 'most_available' | 'round_robin' | 'priority';
   minFreeReserveBytes: number;
   manualAccountId?: string | null;
+  excludeAccountIds?: string[];
   idempotencyKey?: string | null;
 }) {
   const env = getEnv();
@@ -64,6 +121,7 @@ export async function initiateUpload(input: {
     policy: input.routingPolicy,
     minFreeReserveBytes: input.minFreeReserveBytes,
     manualAccountId: input.manualAccountId,
+    excludeAccountIds: input.excludeAccountIds,
     idempotencyKey: input.idempotencyKey ?? null,
   });
 
@@ -79,8 +137,9 @@ export async function initiateUpload(input: {
     }
   }
 
+  let adapter: StorageProvider | undefined;
   try {
-    const adapter = await createProviderAdapter(account);
+    adapter = await createProviderAdapter(account);
     const providerInit = await adapter.initUpload({
       fileId: upload.id,
       fileName: input.fileName,
@@ -101,20 +160,35 @@ export async function initiateUpload(input: {
 
     return { upload: updated, account };
   } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Storage provider initialization failed';
+    const failoverReason = getFailoverReason(err);
+    const shouldFailover = !input.manualAccountId && failoverReason !== null;
+    const errorCode = shouldFailover ? 'PROVIDER_FAILOVER_ELIGIBLE' : 'PROVIDER_UNAVAILABLE';
+
     await db
       .update(uploads)
       .set({
         status: 'failed',
         reservedBytes: 0,
-        errorCode: 'PROVIDER_UNAVAILABLE',
-        errorMessage: err instanceof Error ? err.message : 'Failed to initialize provider upload',
+        errorCode,
+        errorMessage: message,
         updatedAt: new Date(),
       })
       .where(eq(uploads.id, upload.id));
-    throw new RoutingError(
-      'PROVIDER_UNAVAILABLE',
-      err instanceof Error ? err.message : 'Storage provider initialization failed',
-    );
+
+    if (failoverReason === 'quota') {
+      scheduleQuotaRefresh(db, account, adapter);
+    }
+
+    if (shouldFailover) {
+      throw new RoutingError('PROVIDER_FAILOVER_ELIGIBLE', message, {
+        failedAccountId: account.id,
+        reason: failoverReason,
+      });
+    }
+
+    throw new RoutingError('PROVIDER_UNAVAILABLE', message);
   }
 }
 
@@ -188,14 +262,25 @@ async function failUploadSession(
     throw err;
   }
 
-  await adapter.abortUpload(providerUploadId, upload.providerKey ?? undefined);
+  try {
+    await adapter.abortUpload(providerUploadId, upload.providerKey ?? undefined);
+  } catch {
+    // Best-effort abort; still release reservation and record failure below.
+  }
+
+  const errorCode =
+    err instanceof UploadChunkError
+      ? err.code
+      : message === 'FILE_TOO_LARGE'
+        ? 'FILE_TOO_LARGE'
+        : 'PROVIDER_UNAVAILABLE';
 
   await db
     .update(uploads)
     .set({
       status: 'failed',
       reservedBytes: 0,
-      errorCode: message === 'FILE_TOO_LARGE' ? 'FILE_TOO_LARGE' : 'PROVIDER_UNAVAILABLE',
+      errorCode,
       errorMessage: message,
       updatedAt: new Date(),
     })
@@ -338,6 +423,7 @@ export async function processUploadChunk(input: {
   chunkLength: number;
   isFinal: boolean;
   ip?: string | null;
+  allowFailover?: boolean;
 }) {
   const db = getDb();
   const env = getEnv();
@@ -476,22 +562,52 @@ export async function processUploadChunk(input: {
     return { upload: updated ?? { ...upload, status: 'uploading', uploadedBytes: nextUploaded }, completed: false as const };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Chunk upload failed';
+    const failoverReason = getFailoverReason(err);
     const isPermanentProviderClientError =
+      isAuthExpiredError(err) ||
       /Drive uploadChunk failed \((400|401|403|404|410)\)/.test(message) ||
       message === 'FILE_TOO_LARGE';
+
+    if (failoverReason === 'quota') {
+      scheduleQuotaRefresh(db, account, adapter);
+    }
+
     if (!completedMeta && !isPermanentProviderClientError) {
+      const shouldFailover = Boolean(input.allowFailover && failoverReason);
+      const errorCode = shouldFailover ? 'PROVIDER_FAILOVER_ELIGIBLE' : 'PROVIDER_UNAVAILABLE';
       await db
         .update(uploads)
         .set({
           status: 'uploading',
-          errorCode: 'PROVIDER_UNAVAILABLE',
+          errorCode,
           errorMessage: message,
           updatedAt: new Date(),
         })
         .where(eq(uploads.id, upload.id));
+      if (shouldFailover) {
+        throw new UploadChunkError(503, 'PROVIDER_FAILOVER_ELIGIBLE', message, {
+          failedAccountId: account.id,
+          reason: failoverReason,
+        });
+      }
       throw new UploadChunkError(503, 'PROVIDER_UNAVAILABLE', message);
     }
-    return await failUploadSession(db, upload, adapter, providerUploadId, input.ip, err, completedMeta);
+    const errorToThrow =
+      !completedMeta && input.allowFailover && failoverReason
+        ? new UploadChunkError(503, 'PROVIDER_FAILOVER_ELIGIBLE', message, {
+            failedAccountId: account.id,
+            reason: failoverReason,
+          })
+        : err;
+    return await failUploadSession(
+      db,
+      upload,
+      adapter,
+      providerUploadId,
+      input.ip,
+      errorToThrow,
+      completedMeta,
+    );
   }
 }
 

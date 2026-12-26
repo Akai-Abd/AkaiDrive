@@ -22,6 +22,7 @@ const initUploadSchema = z.object({
   sizeBytes: z.number().int().min(0),
   folderId: z.string().uuid().nullable().optional(),
   storageAccountId: z.string().uuid().nullable().optional(),
+  excludeAccountIds: z.array(z.string().uuid()).max(20).optional(),
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 });
 
@@ -60,6 +61,7 @@ export function registerUploadRoutes(app: AppHono): void {
         routingPolicy: user.routingPolicy,
         minFreeReserveBytes: user.minFreeReserveBytes,
         manualAccountId: parsed.data.storageAccountId ?? null,
+        excludeAccountIds: parsed.data.excludeAccountIds,
         idempotencyKey: parsed.data.idempotencyKey ?? null,
       });
 
@@ -79,7 +81,14 @@ export function registerUploadRoutes(app: AppHono): void {
     } catch (err) {
       if (err instanceof RoutingError) {
         return c.json(
-          { success: false, error: { code: err.code, message: err.message } },
+          {
+            success: false,
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(err.details ? { details: err.details } : {}),
+            },
+          },
           err.code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
         );
       }
@@ -117,6 +126,7 @@ export function registerUploadRoutes(app: AppHono): void {
 
     const finalHeader = String(c.req.header('x-chunk-final') ?? '').toLowerCase();
     const isFinal = finalHeader === '1' || finalHeader === 'true';
+    const allowFailover = c.req.header('x-allow-failover') === '1';
 
     try {
       const contentLengthHeader = c.req.header('content-length');
@@ -152,6 +162,7 @@ export function registerUploadRoutes(app: AppHono): void {
         chunkLength,
         isFinal,
         ip: getClientIp(c),
+        allowFailover,
       });
 
       return c.json({
@@ -166,8 +177,15 @@ export function registerUploadRoutes(app: AppHono): void {
     } catch (err) {
       if (err instanceof UploadChunkError) {
         return c.json(
-          { success: false, error: { code: err.code, message: err.message } },
-          err.statusCode as 400 | 404 | 409 | 413,
+          {
+            success: false,
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(err.details ? { details: err.details } : {}),
+            },
+          },
+          err.statusCode as 400 | 404 | 409 | 413 | 503,
         );
       }
       return c.json(
@@ -277,9 +295,11 @@ export function registerUploadRoutes(app: AppHono): void {
       );
     } catch (err) {
       if (err instanceof RoutingError) {
+        const code =
+          err.code === 'PROVIDER_FAILOVER_ELIGIBLE' ? 'PROVIDER_UNAVAILABLE' : err.code;
         return c.json(
-          { success: false, error: { code: err.code, message: err.message } },
-          err.code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
+          { success: false, error: { code, message: err.message } },
+          code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
         );
       }
       const code = (err as Error & { code?: string }).code || 'INTERNAL_ERROR';

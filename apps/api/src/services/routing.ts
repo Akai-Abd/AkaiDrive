@@ -20,10 +20,16 @@ export interface RoutingSelection {
   effectiveAvailableBytes: number | null;
 }
 
+export type RoutingErrorCode =
+  | 'INSUFFICIENT_STORAGE'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'PROVIDER_FAILOVER_ELIGIBLE';
+
 export class RoutingError extends Error {
   constructor(
-    public readonly code: 'INSUFFICIENT_STORAGE' | 'PROVIDER_UNAVAILABLE',
+    public readonly code: RoutingErrorCode,
     message: string,
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -170,6 +176,7 @@ export async function reserveDestinationAndCreateUpload(
     policy: RoutingPolicy;
     minFreeReserveBytes: number;
     manualAccountId?: string | null;
+    excludeAccountIds?: string[];
     idempotencyKey?: string | null;
   },
   db: Database = getDb(),
@@ -250,7 +257,7 @@ export async function reserveDestinationAndCreateUpload(
     createdAt: a.createdAt,
   }));
 
-  const excludedIds = new Set<string>();
+  const excludedIds = new Set<string>(input.manualAccountId ? [] : (input.excludeAccountIds ?? []));
   const maxAttempts = Math.max(1, candidates.length);
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
