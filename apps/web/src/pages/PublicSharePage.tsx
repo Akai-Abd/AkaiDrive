@@ -27,15 +27,21 @@ interface PublicShareResponse {
   files?: PublicFile[];
 }
 
+const EMPTY_FOLDER_TRAIL: Array<{ id: string; name: string }> = [];
+
 export function PublicSharePage({ embed = false }: { embed?: boolean }) {
   const { token } = useParams<{ token: string }>();
   const { theme, toggleTheme } = useAuth();
   const passwordId = useId();
   const imgRef = useRef<HTMLImageElement>(null);
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const loadRequestIdRef = useRef(0);
 
   const [data, setData] = useState<PublicShareResponse | null>(null);
-  const [folderId, setFolderId] = useState<string | null>(null);
-  const [folderTrail, setFolderTrail] = useState<Array<{ id: string; name: string }>>([]);
+  const [folderState, setFolderState] = useState<{
+    token: string | undefined;
+    trail: Array<{ id: string; name: string }>;
+  }>({ token, trail: EMPTY_FOLDER_TRAIL });
   const [password, setPassword] = useState('');
   const [unlockBusy, setUnlockBusy] = useState(false);
   const [error, setError] = useState('');
@@ -46,33 +52,48 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
   const [imgLoading, setImgLoading] = useState(false);
   const [imgError, setImgError] = useState('');
 
+  const folderTrail = folderState.token === token ? folderState.trail : EMPTY_FOLDER_TRAIL;
+  const folderId = folderTrail.length > 0 ? folderTrail[folderTrail.length - 1].id : null;
+
   useEffect(() => {
-    setFolderId(null);
-    setFolderTrail([]);
+    setFolderState({ token, trail: EMPTY_FOLDER_TRAIL });
     setPreview(null);
     setError('');
   }, [token]);
 
   const load = useCallback(async () => {
     if (!token) return;
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const requestId = ++loadRequestIdRef.current;
+
     setLoading(true);
     setError('');
     try {
       const q = folderId ? `?folderId=${encodeURIComponent(folderId)}` : '';
       const res = await apiRequest<PublicShareResponse>(
         `/api/public/shares/${encodeURIComponent(token)}${q}`,
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted || requestId !== loadRequestIdRef.current) return;
       setData(res);
     } catch (err) {
+      if (controller.signal.aborted || requestId !== loadRequestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to open share link');
       setData(null);
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [token, folderId]);
 
   useEffect(() => {
     void load();
+    return () => {
+      loadControllerRef.current?.abort();
+    };
   }, [load]);
 
   const inlineFile = data && !data.locked && data.type === 'file' ? data.file ?? null : null;
@@ -389,10 +410,7 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
             <nav aria-label="Shared folder path" className="flex flex-wrap items-center gap-1 text-sm">
               <button
                 type="button"
-                onClick={() => {
-                  setFolderTrail([]);
-                  setFolderId(null);
-                }}
+                onClick={() => setFolderState({ token, trail: EMPTY_FOLDER_TRAIL })}
                 aria-current={folderTrail.length === 0 ? 'page' : undefined}
                 className={`font-bold hover:underline cursor-pointer ${
                   folderTrail.length === 0
@@ -412,10 +430,15 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                     />
                     <button
                       type="button"
-                      onClick={() => {
-                        setFolderTrail((prev) => prev.slice(0, index + 1));
-                        setFolderId(crumb.id);
-                      }}
+                      onClick={() =>
+                        setFolderState((prev) => ({
+                          token,
+                          trail: (prev.token === token ? prev.trail : EMPTY_FOLDER_TRAIL).slice(
+                            0,
+                            index + 1,
+                          ),
+                        }))
+                      }
                       aria-current={isLast ? 'page' : undefined}
                       className={`truncate max-w-[180px] sm:max-w-[260px] hover:underline cursor-pointer ${
                         isLast
@@ -435,14 +458,17 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                 <button
                   key={f.id}
                   type="button"
-                  onClick={() => {
-                    setFolderTrail((prev) => {
-                      const existingIndex = prev.findIndex((item) => item.id === f.id);
-                      if (existingIndex !== -1) return prev.slice(0, existingIndex + 1);
-                      return [...prev, { id: f.id, name: f.name }];
-                    });
-                    setFolderId(f.id);
-                  }}
+                  onClick={() =>
+                    setFolderState((prev) => {
+                      const base = prev.token === token ? prev.trail : EMPTY_FOLDER_TRAIL;
+                      const existingIndex = base.findIndex((item) => item.id === f.id);
+                      const trail =
+                        existingIndex !== -1
+                          ? base.slice(0, existingIndex + 1)
+                          : [...base, { id: f.id, name: f.name }];
+                      return { token, trail };
+                    })
+                  }
                   className="w-full py-2.5 flex items-center gap-2.5 text-left hover:text-indigo-600 dark:hover:text-indigo-400 text-sm font-medium cursor-pointer"
                 >
                   <Folder className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
