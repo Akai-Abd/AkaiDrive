@@ -75,6 +75,7 @@ function AppRoutes() {
       <Suspense fallback={<RouteFallback />}>
         <Routes>
           <Route path="/s/:token" element={<PublicSharePage />} />
+          <Route path="/r/:token" element={<PublicSharePage />} />
           <Route path="/embed/:token" element={<PublicSharePage embed />} />
           <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="/terms" element={<TermsPage />} />
@@ -90,6 +91,7 @@ function AppRoutes() {
     <Suspense fallback={<RouteFallback />}>
       <Routes>
         <Route path="/s/:token" element={<PublicSharePage />} />
+        <Route path="/r/:token" element={<PublicSharePage />} />
         <Route path="/embed/:token" element={<PublicSharePage embed />} />
         <Route path="/privacy" element={<PrivacyPage />} />
         <Route path="/terms" element={<TermsPage />} />

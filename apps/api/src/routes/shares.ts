@@ -1,10 +1,10 @@
-import { and, asc, desc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, notInArray } from 'drizzle-orm';
 import { getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import { isInlinePreviewable } from '@akaidrive/shared';
 import { getEnv, scheduleBackground } from '../config/env.js';
 import { getDb } from '../db/index.js';
-import { files, folders, permissions, shares, storageAccounts, users } from '../db/schema.js';
+import { files, folders, permissions, shares, storageAccounts, uploads, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
 import {
   generateSecureToken,
@@ -16,15 +16,32 @@ import { isValidUuid } from '../lib/validation.js';
 import { rateLimit } from '../lib/rate-limit.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
+import { RoutingError } from '../services/routing.js';
 import {
   buildFileStreamResponse,
+  consumeShareDownload,
   findActiveShareByRawToken,
   getUserAccessForFolder,
   isFolderDescendantOf,
+  refundShareDownload,
+  refundShareUploadBudget,
+  reserveShareUploadBudget,
   signShareUnlockCookie,
+  touchShareAccess,
   verifyShareUnlockCookie,
 } from '../services/sharing.js';
+import { initiateUpload, processUploadChunk, UploadChunkError } from '../services/uploads.js';
 import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
+
+const MAX_CHUNK_REQUEST_BYTES = 64 * 1024 * 1024; // Must stay below Cloudflare's 100 MB request cap
+const NON_REFUNDABLE_CHUNK_ERROR_CODES = new Set([
+  'UPLOAD_CONFLICT',
+  'UPLOAD_CANCELLED',
+  'INVALID_CHUNK_OFFSET',
+  'INVALID_CHUNK_SIZE',
+  'INVALID_UPLOAD',
+  'NOT_FOUND',
+]);
 
 export function registerSharesRoutes(app: AppHono): void {
   app.get('/api/shares', requireSession, async (c) => {
@@ -37,6 +54,13 @@ export function registerSharesRoutes(app: AppHono): void {
         tokenPrefix: shares.tokenPrefix,
         hasPassword: shares.passwordHash,
         allowDownload: shares.allowDownload,
+        mode: shares.mode,
+        maxFileSizeBytes: shares.maxFileSizeBytes,
+        maxTotalBytes: shares.maxTotalBytes,
+        uploadedTotalBytes: shares.uploadedTotalBytes,
+        maxDownloads: shares.maxDownloads,
+        accessCount: shares.accessCount,
+        lastAccessedAt: shares.lastAccessedAt,
         expiresAt: shares.expiresAt,
         isActive: shares.isActive,
         createdAt: shares.createdAt,
@@ -64,6 +88,13 @@ export function registerSharesRoutes(app: AppHono): void {
         tokenPrefix: r.tokenPrefix,
         hasPassword: Boolean(r.hasPassword),
         allowDownload: r.allowDownload,
+        mode: r.mode,
+        maxFileSizeBytes: r.maxFileSizeBytes,
+        maxTotalBytes: r.maxTotalBytes,
+        uploadedTotalBytes: r.uploadedTotalBytes,
+        maxDownloads: r.maxDownloads,
+        accessCount: r.accessCount,
+        lastAccessedAt: r.lastAccessedAt,
         expiresAt: r.expiresAt,
         isActive: r.isActive,
         createdAt: r.createdAt,
@@ -78,10 +109,17 @@ export function registerSharesRoutes(app: AppHono): void {
         folderId: z.string().uuid().optional(),
         password: z.string().min(8, 'Share password must be at least 8 characters').max(128).nullable().optional(),
         allowDownload: z.boolean().default(true),
+        mode: z.enum(['view', 'upload']).default('view'),
+        maxFileSizeBytes: z.number().int().positive().nullable().optional(),
+        maxTotalBytes: z.number().int().positive().nullable().optional(),
+        maxDownloads: z.number().int().positive().nullable().optional(),
         expiresAt: z.string().datetime().nullable().optional(),
       })
       .refine((v) => Boolean(v.fileId) !== Boolean(v.folderId), {
         message: 'Provide either fileId or folderId',
+      })
+      .refine((v) => v.mode !== 'upload' || Boolean(v.folderId), {
+        message: 'Upload drop-zones require a folderId',
       });
 
     const parsed = schema.safeParse(await parseJsonBody(c));
@@ -124,6 +162,7 @@ export function registerSharesRoutes(app: AppHono): void {
       }
     }
 
+    const isUploadMode = parsed.data.mode === 'upload';
     const rawToken = `akd_sh_${generateSecureToken(24)}`;
     const passwordHash = parsed.data.password ? await hashPassword(parsed.data.password) : null;
     const expiresAt = parsed.data.expiresAt ? new Date(parsed.data.expiresAt) : null;
@@ -137,7 +176,11 @@ export function registerSharesRoutes(app: AppHono): void {
         tokenHash: await sha256Hex(rawToken),
         tokenPrefix: rawToken.slice(0, 14),
         passwordHash,
-        allowDownload: parsed.data.allowDownload,
+        allowDownload: isUploadMode ? false : parsed.data.allowDownload,
+        mode: parsed.data.mode,
+        maxFileSizeBytes: isUploadMode ? (parsed.data.maxFileSizeBytes ?? null) : null,
+        maxTotalBytes: isUploadMode ? (parsed.data.maxTotalBytes ?? null) : null,
+        maxDownloads: isUploadMode ? null : (parsed.data.maxDownloads ?? null),
         expiresAt,
         isActive: true,
       })
@@ -152,6 +195,7 @@ export function registerSharesRoutes(app: AppHono): void {
       ip: getClientIp(c),
       metadata: {
         targetType: parsed.data.fileId ? 'file' : 'folder',
+        mode: created.mode,
         allowDownload: created.allowDownload,
         hasPassword: Boolean(passwordHash),
       },
@@ -166,6 +210,13 @@ export function registerSharesRoutes(app: AppHono): void {
           tokenPrefix: created.tokenPrefix,
           hasPassword: Boolean(passwordHash),
           allowDownload: created.allowDownload,
+          mode: created.mode,
+          maxFileSizeBytes: created.maxFileSizeBytes,
+          maxTotalBytes: created.maxTotalBytes,
+          uploadedTotalBytes: created.uploadedTotalBytes,
+          maxDownloads: created.maxDownloads,
+          accessCount: created.accessCount,
+          lastAccessedAt: created.lastAccessedAt,
           expiresAt: created.expiresAt,
           isActive: created.isActive,
           createdAt: created.createdAt,
@@ -330,21 +381,66 @@ export function registerSharesRoutes(app: AppHono): void {
         data: {
           locked: true,
           type: share.fileId ? 'file' : 'folder',
-          allowDownload: share.allowDownload,
+          mode: share.mode,
+          allowDownload: share.mode === 'upload' ? false : share.allowDownload,
         },
       });
     }
 
     scheduleBackground(
-      recordActivity({
-        userId: share.ownerId,
-        action: 'share.accessed',
-        resourceType: 'share',
-        resourceId: share.id,
-        status: 'success',
-        ip: getClientIp(c),
-      }),
+      Promise.all([
+        touchShareAccess(share.id, db),
+        recordActivity({
+          userId: share.ownerId,
+          action: 'share.accessed',
+          resourceType: 'share',
+          resourceId: share.id,
+          status: 'success',
+          ip: getClientIp(c),
+        }),
+      ]).then(() => undefined),
     );
+
+    if (share.mode === 'upload') {
+      if (!share.folderId) {
+        return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Upload folder not found' } }, 404);
+      }
+
+      const [rootFolder] = await db
+        .select({ id: folders.id, name: folders.name })
+        .from(folders)
+        .where(and(eq(folders.id, share.folderId), isNull(folders.deletedAt)))
+        .limit(1);
+
+      if (!rootFolder) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Upload folder is no longer available' } },
+          404,
+        );
+      }
+
+      return c.json({
+        success: true,
+        data: {
+          locked: false,
+          type: 'folder',
+          mode: 'upload',
+          allowDownload: false,
+          expiresAt: share.expiresAt,
+          rootFolder: { id: rootFolder.id, name: rootFolder.name },
+          maxFileSizeBytes: share.maxFileSizeBytes,
+          maxTotalBytes: share.maxTotalBytes,
+          uploadedTotalBytes: share.uploadedTotalBytes,
+          remainingTotalBytes:
+            share.maxTotalBytes !== null
+              ? Math.max(0, share.maxTotalBytes - share.uploadedTotalBytes)
+              : null,
+        },
+      });
+    }
+
+    const remainingDownloads =
+      share.maxDownloads !== null ? Math.max(0, share.maxDownloads - share.accessCount) : null;
 
     if (share.fileId) {
       const [file] = await db
@@ -372,7 +468,10 @@ export function registerSharesRoutes(app: AppHono): void {
         data: {
           locked: false,
           type: 'file',
+          mode: 'view',
           allowDownload: share.allowDownload,
+          maxDownloads: share.maxDownloads,
+          remainingDownloads,
           expiresAt: share.expiresAt,
           file,
         },
@@ -428,7 +527,10 @@ export function registerSharesRoutes(app: AppHono): void {
       data: {
         locked: false,
         type: 'folder',
+        mode: 'view',
         allowDownload: share.allowDownload,
+        maxDownloads: share.maxDownloads,
+        remainingDownloads,
         expiresAt: share.expiresAt,
         rootFolder: { id: rootFolder.id, name: rootFolder.name },
         currentFolderId: activeFolderId,
@@ -495,6 +597,14 @@ export function registerSharesRoutes(app: AppHono): void {
       );
     }
 
+    // Upload drop-zone tokens must never be used to read or download files.
+    if (share.mode === 'upload') {
+      return c.json(
+        { success: false, error: { code: 'FORBIDDEN', message: 'Upload drop-zone links cannot be used to access files' } },
+        403,
+      );
+    }
+
     if (
       share.passwordHash &&
       !(await verifyShareUnlockCookie(
@@ -553,12 +663,29 @@ export function registerSharesRoutes(app: AppHono): void {
       return c.json({ success: false, error: { code: 'PROVIDER_UNAVAILABLE', message: 'Storage account is disconnected' } }, 409);
     }
 
+    let consumedDownload = false;
+    if (wantsDownload) {
+      // Only increment accessCount on explicit downloads so inline previews never burn maxDownloads.
+      consumedDownload = await consumeShareDownload(share.id, share.maxDownloads !== null, db);
+      if (!consumedDownload) {
+        return c.json(
+          { success: false, error: { code: 'GONE', message: 'Download limit reached for this share link' } },
+          410,
+        );
+      }
+    } else {
+      scheduleBackground(touchShareAccess(share.id, db));
+    }
+
     const rangeHeader = c.req.header('range');
     let result;
     try {
       const adapter = await createProviderAdapter(account);
       result = await adapter.download(file.providerFileId, rangeHeader, c.req.raw.signal);
     } catch (err) {
+      if (consumedDownload) {
+        await refundShareDownload(share.id, db);
+      }
       const status = (err as { statusCode?: number }).statusCode ?? 502;
       return c.json(
         {
@@ -576,6 +703,512 @@ export function registerSharesRoutes(app: AppHono): void {
       wantsDownload,
       cacheControl: share.allowDownload ? undefined : 'no-store',
     });
+  });
+
+  app.post(
+    '/api/public/requests/:token/init',
+    rateLimit({ bucket: 'request-init', maxRequests: 30, windowSeconds: 300 }),
+    async (c) => {
+      const token = c.req.param('token');
+      const schema = z.object({
+        fileName: z.string().trim().min(1).max(255),
+        mimeType: z.string().trim().max(255).default('application/octet-stream'),
+        sizeBytes: z.number().int().min(0),
+        excludeAccountIds: z.array(z.string().uuid()).max(20).optional(),
+        idempotencyKey: z.string().trim().min(1).max(128).optional(),
+      });
+
+      const parsed = schema.safeParse(await parseJsonBody(c));
+      if (!parsed.success) {
+        return c.json(
+          {
+            success: false,
+            error: { code: 'INVALID_FILE', message: parsed.error.issues[0]?.message || 'Invalid upload metadata' },
+          },
+          400,
+        );
+      }
+
+      const db = getDb();
+      const share = await findActiveShareByRawToken(token, db);
+      if (!share) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Upload request link is invalid, expired, or revoked' } },
+          404,
+        );
+      }
+
+      if (share.mode !== 'upload' || !share.folderId) {
+        return c.json(
+          { success: false, error: { code: 'FORBIDDEN', message: 'This share link does not accept uploads' } },
+          403,
+        );
+      }
+
+      if (
+        share.passwordHash &&
+        !(await verifyShareUnlockCookie(
+          getCookie(c, `akd_share_${share.id}`),
+          share.id,
+          share.passwordHash,
+        ))
+      ) {
+        return c.json(
+          { success: false, error: { code: 'LOCKED', message: 'Password required to upload to this request link' } },
+          403,
+        );
+      }
+
+      const [rootFolder] = await db
+        .select({ id: folders.id })
+        .from(folders)
+        .where(
+          and(
+            eq(folders.id, share.folderId),
+            eq(folders.userId, share.ownerId),
+            isNull(folders.deletedAt),
+          ),
+        )
+        .limit(1);
+
+      if (!rootFolder) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Upload folder is no longer available' } },
+          404,
+        );
+      }
+
+      if (share.maxFileSizeBytes !== null && parsed.data.sizeBytes > share.maxFileSizeBytes) {
+        return c.json(
+          {
+            success: false,
+            error: {
+              code: 'FILE_TOO_LARGE',
+              message: 'File exceeds the maximum allowed size for this upload request',
+            },
+          },
+          413,
+        );
+      }
+
+      const scopedIdempotencyKey = parsed.data.idempotencyKey
+        ? `req:${share.id}:${parsed.data.idempotencyKey}`
+        : null;
+
+      if (scopedIdempotencyKey) {
+        const [existingUpload] = await db
+          .select({
+            id: uploads.id,
+            folderId: uploads.folderId,
+            storageAccountId: uploads.storageAccountId,
+            status: uploads.status,
+          })
+          .from(uploads)
+          .where(
+            and(
+              eq(uploads.userId, share.ownerId),
+              eq(uploads.idempotencyKey, scopedIdempotencyKey),
+            ),
+          )
+          .limit(1);
+
+        if (
+          existingUpload &&
+          existingUpload.folderId === share.folderId &&
+          existingUpload.status !== 'failed' &&
+          existingUpload.status !== 'cancelled'
+        ) {
+          return c.json(
+            {
+              success: true,
+              data: {
+                uploadId: existingUpload.id,
+                status: existingUpload.status,
+              },
+            },
+            200,
+          );
+        }
+      }
+
+      const [owner] = await db
+        .select({
+          id: users.id,
+          routingPolicy: users.routingPolicy,
+          minFreeReserveBytes: users.minFreeReserveBytes,
+        })
+        .from(users)
+        .where(eq(users.id, share.ownerId))
+        .limit(1);
+
+      if (!owner) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Upload request owner not found' } },
+          404,
+        );
+      }
+
+      const reserved = await reserveShareUploadBudget(share.id, parsed.data.sizeBytes, db);
+      if (!reserved) {
+        return c.json(
+          {
+            success: false,
+            error: {
+              code: 'REQUEST_BUDGET_EXCEEDED',
+              message: 'This upload request has reached its total storage limit',
+            },
+          },
+          409,
+        );
+      }
+
+      try {
+        const { upload } = await initiateUpload({
+          userId: owner.id,
+          folderId: share.folderId,
+          fileName: parsed.data.fileName,
+          mimeType: parsed.data.mimeType,
+          expectedSizeBytes: parsed.data.sizeBytes,
+          routingPolicy: owner.routingPolicy,
+          minFreeReserveBytes: owner.minFreeReserveBytes,
+          excludeAccountIds: parsed.data.excludeAccountIds,
+          idempotencyKey: scopedIdempotencyKey,
+        });
+
+        return c.json(
+          {
+            success: true,
+            data: {
+              uploadId: upload.id,
+              status: upload.status,
+            },
+          },
+          201,
+        );
+      } catch (err) {
+        await refundShareUploadBudget(share.id, parsed.data.sizeBytes, db);
+        if (err instanceof RoutingError) {
+          return c.json(
+            {
+              success: false,
+              error: {
+                code: err.code,
+                message: err.message,
+                ...(err.details ? { details: err.details } : {}),
+              },
+            },
+            err.code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
+          );
+        }
+        const code = (err as Error & { code?: string }).code || 'INVALID_FILE';
+        return c.json(
+          {
+            success: false,
+            error: { code, message: err instanceof Error ? err.message : 'Upload init failed' },
+          },
+          code === 'FILE_TOO_LARGE' ? 413 : 400,
+        );
+      }
+    },
+  );
+
+  app.put('/api/public/requests/:token/chunk/:uploadId', async (c) => {
+    const token = c.req.param('token');
+    const uploadId = c.req.param('uploadId');
+    if (!isValidUuid(uploadId)) {
+      return c.json(
+        { success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid upload ID' } },
+        400,
+      );
+    }
+
+    const startRaw = c.req.header('x-chunk-start');
+    const startByte = Number(startRaw);
+    if (startRaw === undefined || !Number.isInteger(startByte) || startByte < 0) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: 'x-chunk-start header must be a non-negative integer' },
+        },
+        400,
+      );
+    }
+
+    const finalHeader = String(c.req.header('x-chunk-final') ?? '').toLowerCase();
+    const isFinal = finalHeader === '1' || finalHeader === 'true';
+    const allowFailover = c.req.header('x-allow-failover') === '1';
+
+    const db = getDb();
+    const share = await findActiveShareByRawToken(token, db);
+    if (!share) {
+      return c.json(
+        { success: false, error: { code: 'NOT_FOUND', message: 'Upload request link is invalid, expired, or revoked' } },
+        404,
+      );
+    }
+
+    if (share.mode !== 'upload' || !share.folderId) {
+      return c.json(
+        { success: false, error: { code: 'FORBIDDEN', message: 'This share link does not accept uploads' } },
+        403,
+      );
+    }
+
+    if (
+      share.passwordHash &&
+      !(await verifyShareUnlockCookie(
+        getCookie(c, `akd_share_${share.id}`),
+        share.id,
+        share.passwordHash,
+      ))
+    ) {
+      return c.json(
+        { success: false, error: { code: 'LOCKED', message: 'Password required to upload to this request link' } },
+        403,
+      );
+    }
+
+    const [uploadRow] = await db
+      .select({
+        id: uploads.id,
+        expectedSizeBytes: uploads.expectedSizeBytes,
+      })
+      .from(uploads)
+      .where(
+        and(
+          eq(uploads.id, uploadId),
+          eq(uploads.userId, share.ownerId),
+          eq(uploads.folderId, share.folderId),
+        ),
+      )
+      .limit(1);
+
+    if (!uploadRow) {
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Upload session not found' } }, 404);
+    }
+
+    try {
+      const contentLengthHeader = c.req.header('content-length');
+      const declaredLen = contentLengthHeader !== undefined ? Number(contentLengthHeader) : Number.NaN;
+
+      let chunk: Uint8Array | ReadableStream<Uint8Array>;
+      let chunkLength: number;
+
+      if (c.req.raw.body && Number.isInteger(declaredLen) && declaredLen > 0) {
+        if (declaredLen > MAX_CHUNK_REQUEST_BYTES) {
+          throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
+        }
+        chunk = c.req.raw.body;
+        chunkLength = declaredLen;
+      } else if (declaredLen === 0) {
+        chunk = new Uint8Array(0);
+        chunkLength = 0;
+      } else {
+        const buf = new Uint8Array(await c.req.arrayBuffer());
+        if (buf.byteLength > MAX_CHUNK_REQUEST_BYTES) {
+          throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
+        }
+        chunk = buf;
+        chunkLength = buf.byteLength;
+      }
+
+      if (startByte + chunkLength > uploadRow.expectedSizeBytes) {
+        throw new UploadChunkError(
+          413,
+          'FILE_TOO_LARGE',
+          'Uploaded data exceeds the declared file size',
+        );
+      }
+
+      const result = await processUploadChunk({
+        uploadId,
+        userId: share.ownerId,
+        startByte,
+        chunk,
+        chunkLength,
+        isFinal,
+        ip: getClientIp(c),
+        allowFailover,
+      });
+
+      if (result.completed) {
+        // Task 10 hook: dispatch 'request.uploaded' webhook event here.
+        await recordActivity(
+          {
+            userId: share.ownerId,
+            action: 'request.uploaded',
+            resourceType: 'share',
+            resourceId: share.id,
+            status: 'success',
+            ip: getClientIp(c),
+            metadata: {
+              folderId: share.folderId,
+              fileId: result.file.id,
+              fileName: result.file.name,
+              sizeBytes: result.file.sizeBytes,
+            },
+          },
+          db,
+        );
+      }
+
+      return c.json({
+        success: true,
+        data: {
+          uploadId: result.upload.id,
+          uploadedBytes: result.completed ? result.file.sizeBytes : result.upload.uploadedBytes,
+          completed: result.completed,
+          file: result.completed
+            ? {
+                id: result.file.id,
+                name: result.file.name,
+                mimeType: result.file.mimeType,
+                sizeBytes: result.file.sizeBytes,
+              }
+            : undefined,
+        },
+      });
+    } catch (err) {
+      const errorCode = err instanceof UploadChunkError ? err.code : '';
+      if (!NON_REFUNDABLE_CHUNK_ERROR_CODES.has(errorCode)) {
+        const [latest] = await db
+          .select({ status: uploads.status })
+          .from(uploads)
+          .where(
+            and(
+              eq(uploads.id, uploadId),
+              eq(uploads.userId, share.ownerId),
+              eq(uploads.folderId, share.folderId),
+            ),
+          )
+          .limit(1);
+        if (latest?.status === 'failed' && uploadRow.expectedSizeBytes > 0) {
+          await refundShareUploadBudget(share.id, uploadRow.expectedSizeBytes, db);
+        }
+      }
+
+      if (err instanceof UploadChunkError) {
+        return c.json(
+          {
+            success: false,
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(err.details ? { details: err.details } : {}),
+            },
+          },
+          err.statusCode as 400 | 404 | 409 | 413 | 502 | 503,
+        );
+      }
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'UPLOAD_FAILED',
+            message: err instanceof Error ? err.message : 'Chunk upload failed',
+          },
+        },
+        500,
+      );
+    }
+  });
+
+  app.post('/api/public/requests/:token/cancel/:uploadId', async (c) => {
+    const token = c.req.param('token');
+    const uploadId = c.req.param('uploadId');
+    if (!isValidUuid(uploadId)) {
+      return c.json(
+        { success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid upload ID' } },
+        400,
+      );
+    }
+
+    const db = getDb();
+    const share = await findActiveShareByRawToken(token, db);
+    if (!share) {
+      return c.json(
+        { success: false, error: { code: 'NOT_FOUND', message: 'Upload request link is invalid, expired, or revoked' } },
+        404,
+      );
+    }
+
+    if (share.mode !== 'upload' || !share.folderId) {
+      return c.json(
+        { success: false, error: { code: 'FORBIDDEN', message: 'This share link does not accept uploads' } },
+        403,
+      );
+    }
+
+    if (
+      share.passwordHash &&
+      !(await verifyShareUnlockCookie(
+        getCookie(c, `akd_share_${share.id}`),
+        share.id,
+        share.passwordHash,
+      ))
+    ) {
+      return c.json(
+        { success: false, error: { code: 'LOCKED', message: 'Password required to manage this upload request' } },
+        403,
+      );
+    }
+
+    const [claimed] = await db
+      .update(uploads)
+      .set({ status: 'cancelled', reservedBytes: 0, updatedAt: new Date() })
+      .where(
+        and(
+          eq(uploads.id, uploadId),
+          eq(uploads.userId, share.ownerId),
+          eq(uploads.folderId, share.folderId),
+          notInArray(uploads.status, ['completed', 'failed', 'cancelled']),
+        ),
+      )
+      .returning({
+        expectedSizeBytes: uploads.expectedSizeBytes,
+        providerUploadId: uploads.providerUploadId,
+        providerKey: uploads.providerKey,
+        storageAccountId: uploads.storageAccountId,
+      });
+
+    if (!claimed) {
+      const [existing] = await db
+        .select({ id: uploads.id })
+        .from(uploads)
+        .where(
+          and(
+            eq(uploads.id, uploadId),
+            eq(uploads.userId, share.ownerId),
+            eq(uploads.folderId, share.folderId),
+          ),
+        )
+        .limit(1);
+      if (!existing) {
+        return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Upload session not found' } }, 404);
+      }
+      return c.json({ success: true, data: { cancelled: true } });
+    }
+
+    if (claimed.expectedSizeBytes > 0) {
+      await refundShareUploadBudget(share.id, claimed.expectedSizeBytes, db);
+    }
+
+    if (claimed.providerUploadId) {
+      scheduleBackground(
+        (async () => {
+          const [account] = await db
+            .select()
+            .from(storageAccounts)
+            .where(eq(storageAccounts.id, claimed.storageAccountId))
+            .limit(1);
+          if (!account || account.status === 'disconnected') return;
+          const adapter = await createProviderAdapter(account);
+          await adapter.abortUpload(claimed.providerUploadId!, claimed.providerKey ?? undefined);
+        })().catch(() => undefined),
+      );
+    }
+
+    return c.json({ success: true, data: { cancelled: true } });
   });
 
   app.get('/api/permissions', requireSession, async (c) => {

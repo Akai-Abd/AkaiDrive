@@ -1,11 +1,26 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ChevronRight, Download, Eye, File as FileIcon, Folder, Loader2, Lock, Moon, Sun } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronRight,
+  Download,
+  Eye,
+  File as FileIcon,
+  Folder,
+  Loader2,
+  Lock,
+  Moon,
+  Sun,
+  UploadCloud,
+  X,
+  XCircle,
+} from 'lucide-react';
 import { useParams } from 'react-router-dom';
 import { getPreviewKind } from '@akaidrive/shared';
 import { FilePreviewModal } from '../components/FilePreviewModal';
-import { Alert, Button } from '../components/ui';
+import { Alert, Badge, Button } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
+import { uploadFileInChunks } from '../lib/chunk-uploader';
 import { formatBytes } from '../lib/format';
 
 interface PublicFile {
@@ -19,12 +34,28 @@ interface PublicFile {
 interface PublicShareResponse {
   locked: boolean;
   type: 'file' | 'folder';
+  mode?: 'view' | 'upload';
   allowDownload: boolean;
+  maxFileSizeBytes?: number | null;
+  maxTotalBytes?: number | null;
+  uploadedTotalBytes?: number;
+  remainingTotalBytes?: number | null;
+  maxDownloads?: number | null;
+  remainingDownloads?: number | null;
   file?: PublicFile;
   rootFolder?: { id: string; name: string };
   currentFolderId?: string;
   folders?: Array<{ id: string; name: string; parentId: string | null }>;
   files?: PublicFile[];
+}
+
+interface RequestUploadItem {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  uploadedBytes: number;
+  status: 'preparing' | 'uploading' | 'processing' | 'completed' | 'error' | 'cancelled';
+  error?: string;
 }
 
 const EMPTY_FOLDER_TRAIL: Array<{ id: string; name: string }> = [];
@@ -77,8 +108,11 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
   const { theme, toggleTheme } = useAuth();
   const passwordId = useId();
   const imgRef = useRef<HTMLImageElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const loadControllerRef = useRef<AbortController | null>(null);
   const loadRequestIdRef = useRef(0);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const uploadIdsRef = useRef<Map<string, string>>(new Map());
 
   const [data, setData] = useState<PublicShareResponse | null>(null);
   const [folderState, setFolderState] = useState<{
@@ -94,6 +128,8 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
   const [textError, setTextError] = useState('');
   const [imgLoading, setImgLoading] = useState(false);
   const [imgError, setImgError] = useState('');
+  const [isDragging, setIsDragging] = useState(false);
+  const [uploadItems, setUploadItems] = useState<RequestUploadItem[]>([]);
 
   const folderTrail = folderState.token === token ? folderState.trail : EMPTY_FOLDER_TRAIL;
   const folderId = folderTrail.length > 0 ? folderTrail[folderTrail.length - 1].id : null;
@@ -102,7 +138,187 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
     setFolderState({ token, trail: EMPTY_FOLDER_TRAIL });
     setPreview(null);
     setError('');
+    for (const controller of uploadControllersRef.current.values()) {
+      controller.abort();
+    }
+    uploadControllersRef.current.clear();
+    uploadIdsRef.current.clear();
+    setUploadItems([]);
   }, [token]);
+
+  useEffect(() => {
+    const controllers = uploadControllersRef.current;
+    return () => {
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+    };
+  }, []);
+
+  const refreshMeta = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await apiRequest<PublicShareResponse>(
+        `/api/public/shares/${encodeURIComponent(token)}`,
+      );
+      setData(res);
+    } catch {
+      // Keep current view state if silent refresh fails
+    }
+  }, [token]);
+
+  const cancelRequestUpload = useCallback(
+    (itemId: string) => {
+      const controller = uploadControllersRef.current.get(itemId);
+      controller?.abort();
+      uploadControllersRef.current.delete(itemId);
+      const serverUploadId = uploadIdsRef.current.get(itemId);
+      uploadIdsRef.current.delete(itemId);
+      if (token && serverUploadId) {
+        void fetch(
+          `/api/public/requests/${encodeURIComponent(token)}/cancel/${encodeURIComponent(serverUploadId)}`,
+          { method: 'POST', credentials: 'include' },
+        )
+          .catch(() => undefined)
+          .finally(() => {
+            void refreshMeta();
+          });
+      }
+      setUploadItems((prev) =>
+        prev.map((item) => (item.id === itemId ? { ...item, status: 'cancelled' } : item)),
+      );
+    },
+    [token, refreshMeta],
+  );
+
+  const enqueueRequestFiles = useCallback(
+    (fileList: FileList | File[]) => {
+      if (!token || !data || data.mode !== 'upload') return;
+      const filesToUpload = Array.from(fileList);
+      if (filesToUpload.length === 0) return;
+
+      for (const file of filesToUpload) {
+        const itemId = crypto.randomUUID();
+        if (
+          data.maxFileSizeBytes !== undefined &&
+          data.maxFileSizeBytes !== null &&
+          file.size > data.maxFileSizeBytes
+        ) {
+          setUploadItems((prev) => [
+            {
+              id: itemId,
+              name: file.name,
+              sizeBytes: file.size,
+              uploadedBytes: 0,
+              status: 'error',
+              error: `Exceeds max file size (${formatBytes(data.maxFileSizeBytes)})`,
+            },
+            ...prev,
+          ]);
+          continue;
+        }
+
+        if (
+          data.remainingTotalBytes !== undefined &&
+          data.remainingTotalBytes !== null &&
+          file.size > data.remainingTotalBytes
+        ) {
+          setUploadItems((prev) => [
+            {
+              id: itemId,
+              name: file.name,
+              sizeBytes: file.size,
+              uploadedBytes: 0,
+              status: 'error',
+              error: `Exceeds remaining upload space (${formatBytes(data.remainingTotalBytes)})`,
+            },
+            ...prev,
+          ]);
+          continue;
+        }
+
+        const controller = new AbortController();
+        uploadControllersRef.current.set(itemId, controller);
+        setUploadItems((prev) => [
+          {
+            id: itemId,
+            name: file.name,
+            sizeBytes: file.size,
+            uploadedBytes: 0,
+            status: 'preparing',
+          },
+          ...prev,
+        ]);
+
+        const encodedToken = encodeURIComponent(token);
+        void uploadFileInChunks({
+          file,
+          initUrl: `/api/public/requests/${encodedToken}/init`,
+          chunkUrl: (uploadId) =>
+            `/api/public/requests/${encodedToken}/chunk/${encodeURIComponent(uploadId)}`,
+          cancelUrl: (uploadId) =>
+            `/api/public/requests/${encodedToken}/cancel/${encodeURIComponent(uploadId)}`,
+          initBody: {
+            fileName: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            sizeBytes: file.size,
+          },
+          allowFailover: true,
+          withCredentials: true,
+          idempotencyKey: crypto.randomUUID(),
+          signal: controller.signal,
+          onStatusChange: (status) => {
+            setUploadItems((prev) =>
+              prev.map((item) => (item.id === itemId ? { ...item, status } : item)),
+            );
+          },
+          onProgress: (progress) => {
+            if (progress.uploadId) {
+              uploadIdsRef.current.set(itemId, progress.uploadId);
+            }
+            setUploadItems((prev) =>
+              prev.map((item) =>
+                item.id === itemId
+                  ? { ...item, uploadedBytes: progress.uploadedBytes }
+                  : item,
+              ),
+            );
+          },
+        })
+          .then(() => {
+            uploadControllersRef.current.delete(itemId);
+            uploadIdsRef.current.delete(itemId);
+            setUploadItems((prev) =>
+              prev.map((item) =>
+                item.id === itemId
+                  ? { ...item, status: 'completed', uploadedBytes: file.size }
+                  : item,
+              ),
+            );
+            void refreshMeta();
+          })
+          .catch((err) => {
+            uploadControllersRef.current.delete(itemId);
+            const aborted = controller.signal.aborted || (err instanceof Error && err.message === 'ABORTED');
+            if (aborted) return;
+            setUploadItems((prev) =>
+              prev.map((item) =>
+                item.id === itemId
+                  ? {
+                      ...item,
+                      status: 'error',
+                      error: err instanceof Error ? err.message : 'Upload failed',
+                    }
+                  : item,
+              ),
+            );
+            void refreshMeta();
+          });
+      }
+    },
+    [token, data, refreshMeta],
+  );
 
   const load = useCallback(async () => {
     if (!token) return;
@@ -264,9 +480,13 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                 <Lock className="w-5 h-5" aria-hidden="true" />
               </div>
               <div>
-                <h1 className="font-bold">Protected Share</h1>
+                <h1 className="font-bold">
+                  {data.mode === 'upload' ? 'Protected Upload Request' : 'Protected Share'}
+                </h1>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Enter the share password to continue
+                  {data.mode === 'upload'
+                    ? 'Enter the password to upload files'
+                    : 'Enter the share password to continue'}
                 </p>
               </div>
             </div>
@@ -303,6 +523,13 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
       download ? '&download=1' : ''
     }`;
 
+  const downloadsExhausted =
+    data.maxDownloads !== undefined &&
+    data.maxDownloads !== null &&
+    data.remainingDownloads !== undefined &&
+    data.remainingDownloads !== null &&
+    data.remainingDownloads <= 0;
+
   return (
     <div
       className={`min-h-dvh ${
@@ -314,11 +541,172 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
           <ShareHeader
             theme={theme}
             onToggleTheme={toggleTheme}
-            subtitle={data.allowDownload ? 'View & Download' : 'View only'}
+            subtitle={
+              data.mode === 'upload'
+                ? 'Upload Drop-Zone'
+                : data.allowDownload
+                  ? 'View & Download'
+                  : 'View only'
+            }
           />
         )}
 
-        {data.type === 'file' && data.file ? (
+        {data.mode === 'upload' ? (
+          <div className="glass-panel rounded-2xl p-5 sm:p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-lg sm:text-xl font-bold break-words">
+                    {data.rootFolder?.name || 'Upload Drop-Zone'}
+                  </h1>
+                  <Badge tone="indigo">Drop-Zone</Badge>
+                </div>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Files you upload are sent privately into this folder. Existing contents are never shown.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {data.maxFileSizeBytes !== undefined && data.maxFileSizeBytes !== null && (
+                  <Badge tone="neutral">Max {formatBytes(data.maxFileSizeBytes)} / file</Badge>
+                )}
+                {data.remainingTotalBytes !== undefined && data.remainingTotalBytes !== null && (
+                  <Badge tone={data.remainingTotalBytes > 0 ? 'success' : 'warning'}>
+                    {formatBytes(data.remainingTotalBytes)} remaining
+                  </Badge>
+                )}
+              </div>
+            </div>
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (e.dataTransfer.files?.length) {
+                  enqueueRequestFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`rounded-2xl border-2 border-dashed p-8 sm:p-10 text-center space-y-3 transition-colors ${
+                isDragging
+                  ? 'border-indigo-500 bg-indigo-500/10'
+                  : 'border-zinc-300 dark:border-white/15 bg-zinc-50/70 dark:bg-zinc-900/40'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    enqueueRequestFiles(e.target.files);
+                    e.target.value = '';
+                  }
+                }}
+              />
+              <div className="mx-auto w-11 h-11 rounded-2xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                <UploadCloud className="w-6 h-6" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-sm font-semibold">Drag and drop files here</p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Large files are uploaded automatically in resumable chunks.
+                </p>
+              </div>
+              <div className="pt-1">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={
+                    data.remainingTotalBytes !== undefined &&
+                    data.remainingTotalBytes !== null &&
+                    data.remainingTotalBytes <= 0
+                  }
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Choose Files
+                </Button>
+              </div>
+            </div>
+
+            {uploadItems.length > 0 && (
+              <div aria-live="polite" className="space-y-2.5">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  Uploads
+                </h2>
+                <ul className="divide-y divide-zinc-200/70 dark:divide-white/10 rounded-xl border border-zinc-200/80 dark:border-white/10 overflow-hidden">
+                  {uploadItems.map((item) => {
+                    const pct =
+                      item.sizeBytes > 0
+                        ? Math.min(100, Math.round((item.uploadedBytes / item.sizeBytes) * 100))
+                        : item.status === 'completed'
+                          ? 100
+                          : 0;
+                    const active =
+                      item.status === 'preparing' ||
+                      item.status === 'uploading' ||
+                      item.status === 'processing';
+                    return (
+                      <li
+                        key={item.id}
+                        className="p-3 sm:p-3.5 bg-white/70 dark:bg-zinc-900/40 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-sm">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {item.status === 'completed' ? (
+                              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500" aria-hidden="true" />
+                            ) : item.status === 'error' || item.status === 'cancelled' ? (
+                              <XCircle className="w-4 h-4 shrink-0 text-rose-500" aria-hidden="true" />
+                            ) : (
+                              <Loader2 className="w-4 h-4 shrink-0 animate-spin text-indigo-500" aria-hidden="true" />
+                            )}
+                            <span className="truncate font-medium">{item.name}</span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 text-xs text-zinc-500 dark:text-zinc-400">
+                            <span className="tabular-nums">
+                              {item.status === 'completed'
+                                ? formatBytes(item.sizeBytes)
+                                : item.status === 'cancelled'
+                                  ? 'Cancelled'
+                                  : item.status === 'error'
+                                    ? 'Failed'
+                                    : `${pct}%`}
+                            </span>
+                            {active && (
+                              <button
+                                type="button"
+                                onClick={() => cancelRequestUpload(item.id)}
+                                aria-label={`Cancel ${item.name}`}
+                                className="p-1 rounded-lg hover:bg-zinc-200/70 dark:hover:bg-white/10 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {active && (
+                          <div className="h-1.5 w-full rounded-full bg-zinc-200 dark:bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full bg-indigo-500 transition-all duration-150"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
+                        {item.error && (
+                          <p className="text-xs text-rose-600 dark:text-rose-400">{item.error}</p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+          </div>
+        ) : data.type === 'file' && data.file ? (
           <div className="glass-panel rounded-2xl p-4 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
@@ -327,14 +715,17 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                   {formatBytes(data.file.sizeBytes)} · {data.file.mimeType}
                 </p>
               </div>
-              {data.allowDownload && (
-                <a
-                  href={contentUrlFor(data.file.id, true)}
-                  className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-sm font-semibold shadow-sm transition-colors"
-                >
-                  <Download className="w-4 h-4" aria-hidden="true" /> Download
-                </a>
-              )}
+              {data.allowDownload &&
+                (downloadsExhausted ? (
+                  <Badge tone="warning">Download limit reached</Badge>
+                ) : (
+                  <a
+                    href={contentUrlFor(data.file.id, true)}
+                    className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-sm font-semibold shadow-sm transition-colors"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" /> Download
+                  </a>
+                ))}
             </div>
 
             {(() => {
@@ -343,7 +734,7 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                 return imgError ? (
                   <div className="max-w-md mx-auto w-full space-y-3 py-6">
                     <Alert tone="error">{imgError}</Alert>
-                    {data.allowDownload && (
+                    {data.allowDownload && !downloadsExhausted && (
                       <div className="flex justify-center">
                         <a
                           href={contentUrlFor(data.file.id, true)}
@@ -417,7 +808,7 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                   return (
                     <div className="max-w-md mx-auto w-full space-y-3 py-6">
                       <Alert tone="error">{textError}</Alert>
-                      {data.allowDownload && (
+                      {data.allowDownload && !downloadsExhausted && (
                         <div className="flex justify-center">
                           <a
                             href={contentUrlFor(data.file.id, true)}
@@ -564,7 +955,7 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                       >
                         <Eye className="w-3.5 h-3.5" aria-hidden="true" /> View
                       </button>
-                      {data.allowDownload && (
+                      {data.allowDownload && !downloadsExhausted && (
                         <a
                           href={contentUrlFor(f.id, true)}
                           className="inline-flex items-center gap-1 min-h-[40px] sm:min-h-0 px-2 sm:px-0 text-cyan-600 dark:text-cyan-400 hover:underline"
@@ -590,7 +981,7 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
         file={preview}
         contentUrl={preview ? contentUrlFor(preview.id) : ''}
         downloadUrl={preview ? contentUrlFor(preview.id, true) : undefined}
-        allowDownload={data.allowDownload}
+        allowDownload={data.allowDownload && !downloadsExhausted}
         onClose={() => setPreview(null)}
       />
     </div>

@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, isNull } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
 import { getEnv } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
@@ -247,4 +247,82 @@ export async function findActiveShareByRawToken(rawToken: string, db: Database =
   if (!share || !share.isActive) return null;
   if (share.expiresAt && share.expiresAt <= new Date()) return null;
   return share;
+}
+
+export async function touchShareAccess(shareId: string, db: Database = getDb()): Promise<void> {
+  await db.update(shares).set({ lastAccessedAt: new Date() }).where(eq(shares.id, shareId));
+}
+
+export async function consumeShareDownload(
+  shareId: string,
+  enforceLimit: boolean,
+  db: Database = getDb(),
+): Promise<boolean> {
+  const now = new Date();
+  const whereClause = enforceLimit
+    ? and(
+        eq(shares.id, shareId),
+        eq(shares.isActive, true),
+        or(isNull(shares.maxDownloads), lt(shares.accessCount, shares.maxDownloads)),
+      )
+    : eq(shares.id, shareId);
+  const [updated] = await db
+    .update(shares)
+    .set({
+      accessCount: sql`${shares.accessCount} + 1`,
+      lastAccessedAt: now,
+    })
+    .where(whereClause)
+    .returning({ id: shares.id });
+  return Boolean(updated);
+}
+
+export async function refundShareDownload(shareId: string, db: Database = getDb()): Promise<void> {
+  await db
+    .update(shares)
+    .set({
+      accessCount: sql`max(0, ${shares.accessCount} - 1)`,
+    })
+    .where(eq(shares.id, shareId));
+}
+
+export async function reserveShareUploadBudget(
+  shareId: string,
+  bytes: number,
+  db: Database = getDb(),
+): Promise<boolean> {
+  const now = new Date();
+  const [reserved] = await db
+    .update(shares)
+    .set({
+      uploadedTotalBytes: sql`${shares.uploadedTotalBytes} + ${bytes}`,
+      lastAccessedAt: now,
+    })
+    .where(
+      and(
+        eq(shares.id, shareId),
+        eq(shares.isActive, true),
+        eq(shares.mode, 'upload'),
+        or(
+          isNull(shares.maxTotalBytes),
+          sql`${shares.uploadedTotalBytes} + ${bytes} <= ${shares.maxTotalBytes}`,
+        ),
+      ),
+    )
+    .returning({ id: shares.id });
+  return Boolean(reserved);
+}
+
+export async function refundShareUploadBudget(
+  shareId: string,
+  bytes: number,
+  db: Database = getDb(),
+): Promise<void> {
+  if (bytes <= 0) return;
+  await db
+    .update(shares)
+    .set({
+      uploadedTotalBytes: sql`max(0, ${shares.uploadedTotalBytes} - ${bytes})`,
+    })
+    .where(eq(shares.id, shareId));
 }
