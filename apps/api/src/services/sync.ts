@@ -183,6 +183,7 @@ export async function syncStorageAccount(
                 .update(files)
                 .set({
                   status: 'active',
+                  ...(remote.checksum ? { checksum: remote.checksum } : {}),
                   deletedAt: null,
                   purgeAfterAt: null,
                   updatedAt: new Date(),

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   Eye,
   File as FileIcon,
@@ -18,6 +20,7 @@ import {
   Grid,
   List,
   Pencil,
+  RefreshCw,
   Search,
   Share2,
   SlidersHorizontal,
@@ -35,6 +38,7 @@ import {
   CardGridSkeleton,
   DropdownMenu,
   EmptyState,
+  SkeletonBlock,
   TableSkeleton,
 } from '../components/ui';
 import type { DropdownMenuItem } from '../components/ui';
@@ -71,6 +75,28 @@ interface StorageOption {
   displayName: string;
   status: string;
   isEnabled: boolean;
+}
+
+interface DuplicateFileEntry {
+  id: string;
+  name: string;
+  folderId: string | null;
+  storageAccountId: string;
+  storageAccountName: string;
+  createdAt: string;
+}
+
+interface DuplicateGroupItem {
+  checksum: string;
+  sizeBytes: number;
+  reclaimableBytes: number;
+  files: DuplicateFileEntry[];
+}
+
+interface DuplicateScanResponse {
+  groups: DuplicateGroupItem[];
+  totalReclaimableBytes: number;
+  duplicateFilesCount: number;
 }
 
 function getFileVisual(mimeType: string, extension: string) {
@@ -133,10 +159,22 @@ export function FilesPage() {
   const [error, setError] = useState('');
   const [dragActive, setDragActive] = useState(false);
 
+  // Duplicates advisor
+  const [showDuplicates, setShowDuplicates] = useState(false);
+  const [duplicateData, setDuplicateData] = useState<DuplicateScanResponse | null>(null);
+  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+  const [duplicatesError, setDuplicatesError] = useState('');
+  const [keepCopyByGroup, setKeepCopyByGroup] = useState<Record<string, string>>({});
+
   // Modals
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ type: 'file' | 'folder'; id: string; name: string } | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<{ type: 'file' | 'folder' | 'bulk'; id?: string; name: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    type: 'file' | 'folder' | 'bulk' | 'duplicates';
+    id?: string;
+    name: string;
+    fileIds?: string[];
+  } | null>(null);
   const [moveTargetIds, setMoveTargetIds] = useState<string[] | null>(null);
   const [moveDestFolderId, setMoveDestFolderId] = useState<string>('');
   const [moveBusy, setMoveBusy] = useState(false);
@@ -221,6 +259,22 @@ export function FilesPage() {
     }
   }, [currentFolderId, debouncedQuery, typeFilter, accountFilter, sortBy, sortOrder, page]);
 
+  const loadDuplicates = useCallback(async (surfaceError = false) => {
+    setDuplicatesLoading(true);
+    if (surfaceError) setDuplicatesError('');
+    try {
+      const res = await apiRequest<DuplicateScanResponse>('/api/files/duplicates');
+      setDuplicateData(res);
+      setDuplicatesError('');
+    } catch (err) {
+      if (surfaceError) {
+        setDuplicatesError(err instanceof Error ? err.message : 'Failed to load duplicate files');
+      }
+    } finally {
+      setDuplicatesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadMeta();
   }, [loadMeta]);
@@ -228,6 +282,10 @@ export function FilesPage() {
   useEffect(() => {
     void loadFiles();
   }, [loadFiles]);
+
+  useEffect(() => {
+    void loadDuplicates(false);
+  }, [loadDuplicates]);
 
   // Clipboard paste-to-upload support
   useEffect(() => {
@@ -237,7 +295,10 @@ export function FilesPage() {
         enqueueFiles(pasted, {
           folderId: currentFolderId,
           storageAccountId: manualAccountId || null,
-          onDone: () => void loadFiles(),
+          onDone: () => {
+            void loadFiles();
+            void loadDuplicates(showDuplicates);
+          },
         });
         toast.success(
           `Queued ${pasted.length} pasted file${pasted.length === 1 ? '' : 's'} for upload`,
@@ -246,11 +307,19 @@ export function FilesPage() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [enqueueFiles, currentFolderId, manualAccountId, loadFiles, toast]);
+  }, [enqueueFiles, currentFolderId, manualAccountId, loadFiles, loadDuplicates, showDuplicates, toast]);
 
   const reloadAll = useCallback(async () => {
-    await Promise.all([loadMeta(), loadFiles()]);
-  }, [loadMeta, loadFiles]);
+    await Promise.all([loadMeta(), loadFiles(), loadDuplicates(showDuplicates)]);
+  }, [loadMeta, loadFiles, loadDuplicates, showDuplicates]);
+
+  const toggleDuplicatesView = () => {
+    setShowDuplicates((prev) => {
+      const next = !prev;
+      if (next) void loadDuplicates(true);
+      return next;
+    });
+  };
 
   const folderPathOptions = useMemo(() => buildFolderPathOptions(allFolders), [allFolders]);
 
@@ -446,7 +515,10 @@ export function FilesPage() {
           enqueueFiles(e.dataTransfer.files, {
             folderId: currentFolderId,
             storageAccountId: manualAccountId || null,
-            onDone: () => void loadFiles(),
+            onDone: () => {
+              void loadFiles();
+              void loadDuplicates(showDuplicates);
+            },
           });
         }
       }}
@@ -471,10 +543,11 @@ export function FilesPage() {
           <button
             type="button"
             onClick={() => {
+              setShowDuplicates(false);
               setCurrentFolderId(null);
               setPage(1);
             }}
-            aria-current={currentFolderId === null ? 'page' : undefined}
+            aria-current={!showDuplicates && currentFolderId === null ? 'page' : undefined}
             className="text-lg sm:text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors cursor-pointer"
           >
             My Files
@@ -487,10 +560,11 @@ export function FilesPage() {
                 <button
                   type="button"
                   onClick={() => {
+                    setShowDuplicates(false);
                     setCurrentFolderId(b.id);
                     setPage(1);
                   }}
-                  aria-current={isCurrent ? 'page' : undefined}
+                  aria-current={!showDuplicates && isCurrent ? 'page' : undefined}
                   className="font-semibold text-zinc-700 dark:text-zinc-200 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors truncate max-w-[180px] sm:max-w-none cursor-pointer"
                 >
                   {b.name}
@@ -516,7 +590,10 @@ export function FilesPage() {
                 enqueueFiles(e.target.files, {
                   folderId: currentFolderId,
                   storageAccountId: manualAccountId || null,
-                  onDone: () => void loadFiles(),
+                  onDone: () => {
+                    void loadFiles();
+                    void loadDuplicates(showDuplicates);
+                  },
                 });
                 e.target.value = '';
               }
@@ -544,19 +621,45 @@ export function FilesPage() {
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2 sm:shrink-0">
+          <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:shrink-0">
             <button
               type="button"
               onClick={() => setMobileFiltersOpen((prev) => !prev)}
               aria-expanded={mobileFiltersOpen}
               aria-controls={filterPanelId}
-              className="sm:hidden inline-flex flex-1 min-h-[40px] items-center justify-center gap-2 rounded-xl border border-zinc-200 bg-white/90 px-3 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-white/10 dark:bg-zinc-900/80 dark:text-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+              className="sm:hidden inline-flex flex-1 min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-white/90 px-2.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-white/10 dark:bg-zinc-900/80 dark:text-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
             >
               <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>Filters &amp; Upload Options</span>
+              <span>Filters</span>
               {activeOptionCount > 0 && (
                 <Badge tone="indigo" className="px-1.5 py-0 text-[10px]">
                   {activeOptionCount}
+                </Badge>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleDuplicatesView}
+              aria-pressed={showDuplicates}
+              className={`inline-flex min-h-[40px] sm:min-h-0 sm:py-1.5 items-center justify-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                showDuplicates
+                  ? 'border-indigo-500/60 bg-indigo-600 text-white shadow-xs'
+                  : 'border-zinc-200 bg-white/90 text-zinc-700 hover:bg-zinc-100 dark:border-white/10 dark:bg-zinc-900/80 dark:text-zinc-200 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <Copy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Duplicates</span>
+              {duplicateData && duplicateData.totalReclaimableBytes > 0 && (
+                <Badge
+                  tone={showDuplicates ? 'neutral' : 'warning'}
+                  className={
+                    showDuplicates
+                      ? 'px-1.5 py-0 text-[10px] tabular-nums border-white/30 bg-white/20 text-white dark:border-white/25 dark:bg-white/15 dark:text-white'
+                      : 'px-1.5 py-0 text-[10px] tabular-nums'
+                  }
+                >
+                  {formatBytes(duplicateData.totalReclaimableBytes)}
                 </Badge>
               )}
             </button>
@@ -592,6 +695,7 @@ export function FilesPage() {
           </div>
         </div>
 
+        {!showDuplicates && (
         <div
           id={filterPanelId}
           className={`${
@@ -694,7 +798,216 @@ export function FilesPage() {
             </select>
           </div>
         </div>
+        )}
       </div>
+
+      {showDuplicates ? (
+        <section aria-label="Duplicate files advisor" className="space-y-4">
+          <div
+            aria-live="polite"
+            className="surface-card rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                  Duplicate Advisor
+                </h2>
+                {duplicateData && (
+                  <Badge
+                    tone={duplicateData.totalReclaimableBytes > 0 ? 'warning' : 'success'}
+                    className="tabular-nums"
+                  >
+                    {duplicateData.totalReclaimableBytes > 0
+                      ? `${formatBytes(duplicateData.totalReclaimableBytes)} reclaimable`
+                      : '0 B reclaimable'}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 tabular-nums">
+                {duplicateData
+                  ? `${duplicateData.groups.length} group${duplicateData.groups.length === 1 ? '' : 's'} · ${duplicateData.duplicateFilesCount} redundant cop${duplicateData.duplicateFilesCount === 1 ? 'y' : 'ies'} matched by Drive checksum and size`
+                  : 'Scanning active files across all connected Google Drive accounts.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void loadDuplicates(true)}
+                disabled={duplicatesLoading}
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${duplicatesLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Refresh</span>
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setShowDuplicates(false)}>
+                Back to files
+              </Button>
+            </div>
+          </div>
+
+          {duplicatesError && (
+            <Alert
+              tone="error"
+              action={
+                <Button variant="secondary" size="sm" onClick={() => void loadDuplicates(true)}>
+                  Retry
+                </Button>
+              }
+            >
+              {duplicatesError}
+            </Alert>
+          )}
+
+          {duplicatesLoading && !duplicateData ? (
+            <div className="space-y-3">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="surface-card rounded-2xl p-4 space-y-3">
+                  <SkeletonBlock className="h-5 w-48" />
+                  <SkeletonBlock className="h-10 w-full" />
+                  <SkeletonBlock className="h-10 w-full" />
+                </div>
+              ))}
+            </div>
+          ) : duplicateData && duplicateData.groups.length === 0 ? (
+            <EmptyState
+              icon={CheckCircle2}
+              title="No duplicate files found"
+              description="Active files are grouped when they share the same Google Drive checksum and size."
+              action={
+                <Button variant="secondary" onClick={() => setShowDuplicates(false)}>
+                  Back to files
+                </Button>
+              }
+            />
+          ) : (
+            <div className="space-y-3">
+              {(duplicateData?.groups ?? []).map((group) => {
+                const groupKey = `${group.checksum}:${group.sizeBytes}`;
+                const selectedKeepId = group.files.some((f) => f.id === keepCopyByGroup[groupKey])
+                  ? keepCopyByGroup[groupKey]
+                  : group.files[0]?.id;
+                const keptFile = group.files.find((f) => f.id === selectedKeepId) ?? group.files[0];
+                const redundantIds = keptFile
+                  ? group.files.filter((f) => f.id !== keptFile.id).map((f) => f.id)
+                  : [];
+                const canDeleteRedundant =
+                  Boolean(keptFile) && redundantIds.length > 0 && redundantIds.length < group.files.length;
+
+                return (
+                  <div key={groupKey} className="surface-card rounded-2xl p-4 space-y-3 min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 truncate">
+                          {keptFile?.name ?? 'Duplicate group'}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span title={group.checksum}>
+                            <Badge tone="neutral" className="font-mono text-[11px]">
+                              {group.checksum.slice(0, 8)}
+                            </Badge>
+                          </span>
+                          <Badge tone="neutral" className="tabular-nums text-[11px]">
+                            {formatBytes(group.sizeBytes)} each
+                          </Badge>
+                          <Badge
+                            tone={group.reclaimableBytes > 0 ? 'warning' : 'neutral'}
+                            className="tabular-nums text-[11px]"
+                          >
+                            Reclaim {formatBytes(group.reclaimableBytes)}
+                          </Badge>
+                        </div>
+                      </div>
+
+                      <Button
+                        variant="outline-danger"
+                        size="sm"
+                        disabled={!canDeleteRedundant}
+                        onClick={() => {
+                          if (!canDeleteRedundant || !keptFile) return;
+                          setDeleteTarget({
+                            type: 'duplicates',
+                            fileIds: redundantIds,
+                            name: `${redundantIds.length} redundant cop${redundantIds.length === 1 ? 'y' : 'ies'} (keeping "${keptFile.name}" on ${keptFile.storageAccountName})`,
+                          });
+                        }}
+                        className="w-full sm:w-auto shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Delete redundant copies ({redundantIds.length})</span>
+                      </Button>
+                    </div>
+
+                    <fieldset className="divide-y divide-zinc-200/70 dark:divide-white/[0.06] border-t border-zinc-200/70 dark:border-white/[0.06]">
+                      <legend className="sr-only">
+                        Select one copy to keep for checksum {group.checksum.slice(0, 8)}
+                      </legend>
+                      {group.files.map((file, index) => {
+                        const isKept = keptFile?.id === file.id;
+                        const createdDate = new Date(file.createdAt);
+                        return (
+                          <label
+                            key={file.id}
+                            className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 py-2.5 px-2 -mx-2 rounded-lg transition-colors cursor-pointer ${
+                              isKept
+                                ? 'bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08]'
+                                : 'hover:bg-zinc-100/70 dark:hover:bg-white/[0.03]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="radio"
+                                name={`keep-group-${groupKey}`}
+                                checked={isKept}
+                                onChange={() =>
+                                  setKeepCopyByGroup((prev) => ({
+                                    ...prev,
+                                    [groupKey]: file.id,
+                                  }))
+                                }
+                                aria-label={`Keep ${file.name} on ${file.storageAccountName}`}
+                                className="w-4 h-4 accent-indigo-600 shrink-0 cursor-pointer"
+                              />
+                              <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                                {file.name}
+                              </span>
+                              {index === 0 && (
+                                <Badge tone="indigo" className="px-1.5 py-0 text-[10px] shrink-0">
+                                  Oldest
+                                </Badge>
+                              )}
+                              {isKept && (
+                                <Badge tone="success" className="px-1.5 py-0 text-[10px] shrink-0">
+                                  Keep
+                                </Badge>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pl-6 sm:pl-0 shrink-0">
+                              <Badge tone="neutral" className="text-[11px] max-w-[180px] truncate">
+                                {file.storageAccountName}
+                              </Badge>
+                              <span
+                                className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap"
+                                title={createdDate.toLocaleString()}
+                              >
+                                {createdDate.toLocaleDateString()}
+                              </span>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </fieldset>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : (
+      <>
 
       {error && (
         <Alert
@@ -1031,6 +1344,8 @@ export function FilesPage() {
           </div>
         </div>
       )}
+      </>
+      )}
 
       {/* Modals */}
       <FilePreviewModal
@@ -1087,13 +1402,31 @@ export function FilesPage() {
       <ConfirmModal
         open={Boolean(deleteTarget)}
         title="Move to Recycle Bin"
-        message={`Move "${deleteTarget?.name}" to the Recycle Bin?`}
+        message={
+          deleteTarget?.type === 'duplicates'
+            ? `Move ${deleteTarget.name} to the Recycle Bin?`
+            : `Move "${deleteTarget?.name}" to the Recycle Bin?`
+        }
         confirmLabel="Move to Bin"
         danger
         onClose={() => setDeleteTarget(null)}
         onConfirm={async () => {
           if (!deleteTarget) return;
-          if (deleteTarget.type === 'bulk') {
+          if (deleteTarget.type === 'duplicates') {
+            const ids = deleteTarget.fileIds ?? [];
+            if (ids.length === 0) {
+              throw new Error('No redundant copies selected to delete');
+            }
+            for (let i = 0; i < ids.length; i += 200) {
+              await apiRequest('/api/files/bulk', {
+                method: 'POST',
+                body: JSON.stringify({ action: 'delete', fileIds: ids.slice(i, i + 200) }),
+              });
+            }
+            toast.success(
+              `Moved ${ids.length} redundant cop${ids.length === 1 ? 'y' : 'ies'} to Recycle Bin`,
+            );
+          } else if (deleteTarget.type === 'bulk') {
             await apiRequest('/api/files/bulk', {
               method: 'POST',
               body: JSON.stringify({ action: 'delete', fileIds: Array.from(selectedIds) }),

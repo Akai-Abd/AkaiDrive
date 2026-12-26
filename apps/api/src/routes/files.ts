@@ -21,6 +21,7 @@ import { recordActivity } from '../lib/activity.js';
 import { isValidUuid, escapeIlike, getFileExtension } from '../lib/validation.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
+import { checkPotentialDuplicates, findDuplicateGroups } from '../services/duplicates.js';
 import { isAuthExpiredError } from '../services/google-oauth.js';
 import { getRecycleRetentionDays } from '../services/settings.js';
 import { buildFileStreamResponse, getUserAccessForFile, getUserAccessForFolder } from '../services/sharing.js';
@@ -494,6 +495,35 @@ export function registerFileRoutes(app: AppHono): void {
         },
       },
     });
+  });
+
+  app.get('/api/files/duplicates', async (c) => {
+    const result = await findDuplicateGroups(c.get('authUser')!.id, getDb());
+    return c.json({ success: true, data: result });
+  });
+
+  app.post('/api/files/check-duplicate', async (c) => {
+    const schema = z.object({
+      checksum: z.string().trim().max(128).nullable().optional(),
+      name: z.string().trim().max(255).nullable().optional(),
+      sizeBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message || 'Invalid duplicate check input',
+          },
+        },
+        400,
+      );
+    }
+
+    const matches = await checkPotentialDuplicates(c.get('authUser')!.id, parsed.data, getDb());
+    return c.json({ success: true, data: { matches } });
   });
 
   app.patch('/api/files/:id', async (c) => {
