@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, notInArray } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import { isInlinePreviewable } from '@akaidrive/shared';
@@ -40,6 +40,8 @@ const NON_REFUNDABLE_CHUNK_ERROR_CODES = new Set([
   'INVALID_CHUNK_OFFSET',
   'INVALID_CHUNK_SIZE',
   'INVALID_UPLOAD',
+  'FILE_TOO_LARGE',
+  'CHUNK_TOO_LARGE',
   'NOT_FOUND',
 ]);
 
@@ -409,7 +411,13 @@ export function registerSharesRoutes(app: AppHono): void {
       const [rootFolder] = await db
         .select({ id: folders.id, name: folders.name })
         .from(folders)
-        .where(and(eq(folders.id, share.folderId), isNull(folders.deletedAt)))
+        .where(
+          and(
+            eq(folders.id, share.folderId),
+            eq(folders.userId, share.ownerId),
+            isNull(folders.deletedAt),
+          ),
+        )
         .limit(1);
 
       if (!rootFolder) {
@@ -646,7 +654,8 @@ export function registerSharesRoutes(app: AppHono): void {
     }
 
     const wantsDownload = download === '1' || download === 'true';
-    if (!share.allowDownload && (wantsDownload || !isInlinePreviewable(file.mimeType, file.name))) {
+    const inlineOk = isInlinePreviewable(file.mimeType, file.name);
+    if (!share.allowDownload && (wantsDownload || !inlineOk)) {
       return c.json(
         { success: false, error: { code: 'FORBIDDEN', message: 'Downloads are disabled for this share' } },
         403,
@@ -663,9 +672,10 @@ export function registerSharesRoutes(app: AppHono): void {
       return c.json({ success: false, error: { code: 'PROVIDER_UNAVAILABLE', message: 'Storage account is disconnected' } }, 409);
     }
 
+    // Non-previewable files are always served as attachments, so they count against maxDownloads even without ?download=1.
+    const countsAsDownload = wantsDownload || !inlineOk;
     let consumedDownload = false;
-    if (wantsDownload) {
-      // Only increment accessCount on explicit downloads so inline previews never burn maxDownloads.
+    if (countsAsDownload) {
       consumedDownload = await consumeShareDownload(share.id, share.maxDownloads !== null, db);
       if (!consumedDownload) {
         return c.json(
@@ -863,7 +873,7 @@ export function registerSharesRoutes(app: AppHono): void {
       }
 
       try {
-        const { upload } = await initiateUpload({
+        const { upload, deduplicated } = await initiateUpload({
           userId: owner.id,
           folderId: share.folderId,
           fileName: parsed.data.fileName,
@@ -875,6 +885,10 @@ export function registerSharesRoutes(app: AppHono): void {
           idempotencyKey: scopedIdempotencyKey,
         });
 
+        if (deduplicated) {
+          await refundShareUploadBudget(share.id, parsed.data.sizeBytes, db);
+        }
+
         return c.json(
           {
             success: true,
@@ -883,7 +897,7 @@ export function registerSharesRoutes(app: AppHono): void {
               status: upload.status,
             },
           },
-          201,
+          deduplicated ? 200 : 201,
         );
       } catch (err) {
         await refundShareUploadBudget(share.id, parsed.data.sizeBytes, db);
@@ -912,7 +926,10 @@ export function registerSharesRoutes(app: AppHono): void {
     },
   );
 
-  app.put('/api/public/requests/:token/chunk/:uploadId', async (c) => {
+  app.put(
+    '/api/public/requests/:token/chunk/:uploadId',
+    rateLimit({ bucket: 'request-chunk', maxRequests: 300, windowSeconds: 300 }),
+    async (c) => {
     const token = c.req.param('token');
     const uploadId = c.req.param('uploadId');
     if (!isValidUuid(uploadId)) {
@@ -972,6 +989,7 @@ export function registerSharesRoutes(app: AppHono): void {
       .select({
         id: uploads.id,
         expectedSizeBytes: uploads.expectedSizeBytes,
+        status: uploads.status,
       })
       .from(uploads)
       .where(
@@ -987,39 +1005,46 @@ export function registerSharesRoutes(app: AppHono): void {
       return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Upload session not found' } }, 404);
     }
 
-    try {
-      const contentLengthHeader = c.req.header('content-length');
-      const declaredLen = contentLengthHeader !== undefined ? Number(contentLengthHeader) : Number.NaN;
+    const contentLengthHeader = c.req.header('content-length');
+    const declaredLen = contentLengthHeader !== undefined ? Number(contentLengthHeader) : Number.NaN;
 
-      let chunk: Uint8Array | ReadableStream<Uint8Array>;
-      let chunkLength: number;
+    let chunk: Uint8Array | ReadableStream<Uint8Array>;
+    let chunkLength: number;
 
-      if (c.req.raw.body && Number.isInteger(declaredLen) && declaredLen > 0) {
-        if (declaredLen > MAX_CHUNK_REQUEST_BYTES) {
-          throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
-        }
-        chunk = c.req.raw.body;
-        chunkLength = declaredLen;
-      } else if (declaredLen === 0) {
-        chunk = new Uint8Array(0);
-        chunkLength = 0;
-      } else {
-        const buf = new Uint8Array(await c.req.arrayBuffer());
-        if (buf.byteLength > MAX_CHUNK_REQUEST_BYTES) {
-          throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
-        }
-        chunk = buf;
-        chunkLength = buf.byteLength;
-      }
-
-      if (startByte + chunkLength > uploadRow.expectedSizeBytes) {
-        throw new UploadChunkError(
+    if (c.req.raw.body && Number.isInteger(declaredLen) && declaredLen > 0) {
+      if (declaredLen > MAX_CHUNK_REQUEST_BYTES) {
+        return c.json(
+          { success: false, error: { code: 'CHUNK_TOO_LARGE', message: `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes` } },
           413,
-          'FILE_TOO_LARGE',
-          'Uploaded data exceeds the declared file size',
         );
       }
+      chunk = c.req.raw.body;
+      chunkLength = declaredLen;
+    } else if (declaredLen === 0) {
+      chunk = new Uint8Array(0);
+      chunkLength = 0;
+    } else {
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      if (buf.byteLength > MAX_CHUNK_REQUEST_BYTES) {
+        return c.json(
+          { success: false, error: { code: 'CHUNK_TOO_LARGE', message: `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes` } },
+          413,
+        );
+      }
+      chunk = buf;
+      chunkLength = buf.byteLength;
+    }
 
+    if (startByte + chunkLength > uploadRow.expectedSizeBytes) {
+      return c.json(
+        { success: false, error: { code: 'FILE_TOO_LARGE', message: 'Uploaded data exceeds the declared file size' } },
+        413,
+      );
+    }
+
+    const wasActiveBeforeChunk = uploadRow.status === 'queued' || uploadRow.status === 'uploading';
+
+    try {
       const result = await processUploadChunk({
         uploadId,
         userId: share.ownerId,
@@ -1070,19 +1095,30 @@ export function registerSharesRoutes(app: AppHono): void {
       });
     } catch (err) {
       const errorCode = err instanceof UploadChunkError ? err.code : '';
-      if (!NON_REFUNDABLE_CHUNK_ERROR_CODES.has(errorCode)) {
-        const [latest] = await db
-          .select({ status: uploads.status })
-          .from(uploads)
+      if (
+        wasActiveBeforeChunk &&
+        !NON_REFUNDABLE_CHUNK_ERROR_CODES.has(errorCode) &&
+        uploadRow.expectedSizeBytes > 0
+      ) {
+        const [markedRefunded] = await db
+          .update(uploads)
+          .set({
+            errorCode: sql`COALESCE(${uploads.errorCode}, 'UPLOAD_FAILED') || '_REFUNDED'`,
+          })
           .where(
             and(
               eq(uploads.id, uploadId),
               eq(uploads.userId, share.ownerId),
               eq(uploads.folderId, share.folderId),
+              eq(uploads.status, 'failed'),
+              or(
+                isNull(uploads.errorCode),
+                sql`${uploads.errorCode} NOT LIKE '%\\_REFUNDED' ESCAPE '\\'`,
+              ),
             ),
           )
-          .limit(1);
-        if (latest?.status === 'failed' && uploadRow.expectedSizeBytes > 0) {
+          .returning({ id: uploads.id });
+        if (markedRefunded) {
           await refundShareUploadBudget(share.id, uploadRow.expectedSizeBytes, db);
         }
       }
@@ -1111,9 +1147,13 @@ export function registerSharesRoutes(app: AppHono): void {
         500,
       );
     }
-  });
+    },
+  );
 
-  app.post('/api/public/requests/:token/cancel/:uploadId', async (c) => {
+  app.post(
+    '/api/public/requests/:token/cancel/:uploadId',
+    rateLimit({ bucket: 'request-cancel', maxRequests: 60, windowSeconds: 300 }),
+    async (c) => {
     const token = c.req.param('token');
     const uploadId = c.req.param('uploadId');
     if (!isValidUuid(uploadId)) {
@@ -1209,7 +1249,8 @@ export function registerSharesRoutes(app: AppHono): void {
     }
 
     return c.json({ success: true, data: { cancelled: true } });
-  });
+    },
+  );
 
   app.get('/api/permissions', requireSession, async (c) => {
     const db = getDb();

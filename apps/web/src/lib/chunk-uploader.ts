@@ -367,6 +367,13 @@ export async function uploadFileInChunks(
       return { uploadId: initData.uploadId, file: lastFile };
     } catch (err) {
       if (input.signal.aborted || (err instanceof Error && err.message === 'ABORTED')) {
+        if (input.cancelUrl) {
+          void fetch(input.cancelUrl(initData.uploadId), {
+            method: 'POST',
+            credentials: withCredentials ? 'include' : 'omit',
+            headers: input.headers,
+          }).catch(() => undefined);
+        }
         throw new Error('ABORTED');
       }
       const failover = getFailoverDetails(err);
@@ -376,7 +383,7 @@ export async function uploadFileInChunks(
         failover &&
         !excludeAccountIds.includes(failover.failedAccountId)
       ) {
-        if (input.cancelUrl && failover.reason === 'provider_error') {
+        if (input.cancelUrl && (failover.reason === 'provider_error' || failover.reason === 'quota')) {
           await fetch(input.cancelUrl(initData.uploadId), {
             method: 'POST',
             credentials: withCredentials ? 'include' : 'omit',

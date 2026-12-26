@@ -126,7 +126,7 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
           : null;
 
       const isUploadMode = target.type === 'folder' && shareMode === 'upload';
-      const parsedMaxDownloads = maxDownloads.trim() ? Number.parseInt(maxDownloads, 10) : null;
+      const parsedMaxDownloads = maxDownloads.trim() ? Number(maxDownloads.trim()) : null;
       const parsedMaxFileSizeBytes = maxFileSizeMb.trim()
         ? Math.round(Number.parseFloat(maxFileSizeMb) * 1024 * 1024)
         : null;

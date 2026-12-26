@@ -145,6 +145,9 @@ function evalSetValue(val: unknown, currentVal: number | Date | string | boolean
     if (/(?:"shares"\.)?"access_count"\s*\+\s*\?/i.test(compiled.sql)) {
       return Number(currentVal ?? 0) + Number(compiled.params[0] ?? 0);
     }
+    if (/COALESCE\((?:"uploads"\.)?"error_code",\s*'UPLOAD_FAILED'\)\s*\|\|\s*'_REFUNDED'/i.test(compiled.sql)) {
+      return `${currentVal ?? 'UPLOAD_FAILED'}_REFUNDED`;
+    }
     throw new Error(`Unsupported SET sql in mock: ${compiled.sql}`);
   }
   return val;
@@ -207,12 +210,25 @@ function matchUploadWhere(row: MockUploadRow, sqlStr: string, params: unknown[])
     .map((s) => s.trim());
 
   for (const part of parts) {
+    if (part.includes(' or ')) {
+      const inner = part.replace(/^\((.*)\)$/s, '$1');
+      if (
+        /(?:"uploads"\.)?"error_code"\s+is\s+null/i.test(inner) &&
+        /(?:"uploads"\.)?"error_code"\s+not\s+like\s+'%\\%?_REFUNDED'/i.test(inner)
+      ) {
+        if (row.errorCode !== null && row.errorCode.endsWith('_REFUNDED')) return false;
+        continue;
+      }
+      throw new Error(`Unsupported OR predicate in upload mock: ${part}`);
+    }
     if (/"uploads"\."status"\s+not\s+in\s*\(([^)]*)\)/i.test(part) || /"status"\s+not\s+in\s*\(([^)]*)\)/i.test(part)) {
       const match = part.match(/\(([^)]*)\)/)!;
       const count = match[1].split(',').filter((x) => x.trim() === '?').length;
       const disallowed = params.slice(i, i + count);
       i += count;
       if (disallowed.includes(row.status)) return false;
+    } else if (/"status"\s*=\s*\?/i.test(part)) {
+      if (row.status !== params[i++]) return false;
     } else if (/"id"\s*=\s*\?/i.test(part)) {
       if (row.id !== params[i++]) return false;
     } else if (/"user_id"\s*=\s*\?/i.test(part)) {
@@ -425,7 +441,10 @@ function createMockDb() {
               for (const row of mockState.uploads) {
                 if (matchUploadWhere(row, whereSql, params)) {
                   for (const [k, v] of Object.entries(vals)) {
-                    (row as unknown as Record<string, unknown>)[k] = v;
+                    (row as unknown as Record<string, unknown>)[k] = evalSetValue(
+                      v,
+                      (row as unknown as Record<string, unknown>)[k] as number | Date | string | boolean | null,
+                    );
                   }
                   updated.push({ ...row });
                 }
@@ -503,6 +522,7 @@ vi.mock('../services/uploads.js', async (importOriginal) => {
           displayName: 'Primary Drive',
           provider: 'google_drive',
         },
+        deduplicated: false,
       };
     }),
     processUploadChunk: vi.fn(async (input: Record<string, unknown>) => {
@@ -1004,6 +1024,26 @@ describe('File Drop-Zones & share download limits', () => {
     expect(cancelAfterFail.status).toBe(200);
     expect(mockState.shares[0].uploadedTotalBytes).toBe(300);
 
+    // Replaying an oversized PUT /chunk/:uploadId after failure must NOT refund a second time
+    const replayOversizedAfterFail = await req(app, {
+      method: 'PUT',
+      url: `/api/public/requests/${RAW_TOKEN}/chunk/${UPLOAD_ID}`,
+      headers: { 'x-chunk-start': '0', 'x-chunk-final': '1', 'content-length': '201' },
+      body: new Uint8Array(201),
+    });
+    expect(replayOversizedAfterFail.status).toBe(413);
+    expect(mockState.shares[0].uploadedTotalBytes).toBe(300);
+
+    // Replaying a normal-sized PUT /chunk/:uploadId after failure must NOT refund a second time
+    const replayAfterFail = await req(app, {
+      method: 'PUT',
+      url: `/api/public/requests/${RAW_TOKEN}/chunk/${UPLOAD_ID}`,
+      headers: { 'x-chunk-start': '0', 'x-chunk-final': '1', 'content-length': '10' },
+      body: new Uint8Array(10),
+    });
+    expect(replayAfterFail.status).toBe(502);
+    expect(mockState.shares[0].uploadedTotalBytes).toBe(300);
+
     // Fresh queued upload cancelled twice refunds only once
     const upload2Id = '88888888-8888-4888-8888-888888888888';
     mockState.uploads.push({
@@ -1132,5 +1172,141 @@ describe('File Drop-Zones & share download limits', () => {
       lastStatus = res.status;
     }
     expect(lastStatus).toBe(429);
+  });
+
+  it('should ignore ?folderId on upload-mode shares and return zero files/subfolders', async () => {
+    mockState.shares.push({
+      id: SHARE_ID,
+      ownerId: OWNER_ID,
+      fileId: null,
+      folderId: FOLDER_ID,
+      tokenHash: await sha256Hex(RAW_TOKEN),
+      tokenPrefix: RAW_TOKEN.slice(0, 14),
+      passwordHash: null,
+      allowDownload: false,
+      mode: 'upload',
+      maxFileSizeBytes: 5_000_000,
+      maxTotalBytes: 10_000_000,
+      uploadedTotalBytes: 0,
+      maxDownloads: null,
+      accessCount: 0,
+      lastAccessedAt: null,
+      expiresAt: null,
+      isActive: true,
+      createdAt: new Date(),
+    });
+
+    const app = buildApp();
+    const res = await req(app, {
+      method: 'GET',
+      url: `/api/public/shares/${RAW_TOKEN}?folderId=${OTHER_FOLDER_ID}`,
+    });
+    expect(res.status).toBe(200);
+    const data = res.json().data;
+    expect(data.mode).toBe('upload');
+    expect(data.files).toBeUndefined();
+    expect(data.folders).toBeUndefined();
+    expect(mockState.folderContentQueries).toBe(0);
+  });
+
+  it('should count non-previewable files against maxDownloads even without ?download=1', async () => {
+    const zipFileId = '77777777-7777-4777-8777-777777777777';
+    mockState.files.push({
+      id: zipFileId,
+      userId: OWNER_ID,
+      folderId: FOLDER_ID,
+      storageAccountId: ACCOUNT_ID,
+      providerFileId: 'drv-zip-1',
+      name: 'archive.zip',
+      mimeType: 'application/zip',
+      extension: 'zip',
+      sizeBytes: 2048,
+      checksum: null,
+      providerEtag: null,
+      providerModifiedAt: null,
+      status: 'active',
+      createdAt: new Date(),
+    });
+    mockState.shares.push({
+      id: SHARE_ID,
+      ownerId: OWNER_ID,
+      fileId: zipFileId,
+      folderId: null,
+      tokenHash: await sha256Hex(RAW_TOKEN),
+      tokenPrefix: RAW_TOKEN.slice(0, 14),
+      passwordHash: null,
+      allowDownload: true,
+      mode: 'view',
+      maxFileSizeBytes: null,
+      maxTotalBytes: null,
+      uploadedTotalBytes: 0,
+      maxDownloads: 1,
+      accessCount: 0,
+      lastAccessedAt: null,
+      expiresAt: null,
+      isActive: true,
+      createdAt: new Date(),
+    });
+
+    const app = buildApp();
+    const first = await req(app, {
+      method: 'GET',
+      url: `/api/public/shares/${RAW_TOKEN}/content`,
+    });
+    expect(first.status).toBe(200);
+    expect(mockState.shares[0].accessCount).toBe(1);
+
+    const second = await req(app, {
+      method: 'GET',
+      url: `/api/public/shares/${RAW_TOKEN}/content`,
+    });
+    expect(second.status).toBe(410);
+    expect(second.json().error.code).toBe('GONE');
+    expect(mockState.shares[0].accessCount).toBe(1);
+  });
+
+  it('should refund duplicate reservation and return 200 when initiateUpload deduplicates', async () => {
+    mockState.shares.push({
+      id: SHARE_ID,
+      ownerId: OWNER_ID,
+      fileId: null,
+      folderId: FOLDER_ID,
+      tokenHash: await sha256Hex(RAW_TOKEN),
+      tokenPrefix: RAW_TOKEN.slice(0, 14),
+      passwordHash: null,
+      allowDownload: false,
+      mode: 'upload',
+      maxFileSizeBytes: 1000,
+      maxTotalBytes: 1000,
+      uploadedTotalBytes: 200,
+      maxDownloads: null,
+      accessCount: 0,
+      lastAccessedAt: null,
+      expiresAt: null,
+      isActive: true,
+      createdAt: new Date(),
+    });
+    mockState.initiateUploadImpl = async () => ({
+      upload: {
+        id: UPLOAD_ID,
+        status: 'queued',
+      },
+      account: {
+        id: ACCOUNT_ID,
+        displayName: 'Primary Drive',
+        provider: 'google_drive',
+      },
+      deduplicated: true,
+    });
+
+    const app = buildApp();
+    const res = await req(app, {
+      method: 'POST',
+      url: `/api/public/requests/${RAW_TOKEN}/init`,
+      payload: { fileName: 'dup.bin', sizeBytes: 300, idempotencyKey: 'same-key' },
+    });
+    expect(res.status).toBe(200);
+    expect(res.json().data.uploadId).toBe(UPLOAD_ID);
+    expect(mockState.shares[0].uploadedTotalBytes).toBe(200);
   });
 });

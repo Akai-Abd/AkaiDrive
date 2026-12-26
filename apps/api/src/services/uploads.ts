@@ -127,7 +127,7 @@ export async function initiateUpload(input: {
 
   if (deduplicated) {
     if (upload.providerUploadId || upload.status === 'completed') {
-      return { upload, account };
+      return { upload, account, deduplicated: true };
     }
     if (upload.status === 'preparing') {
       throw new RoutingError(
@@ -158,7 +158,7 @@ export async function initiateUpload(input: {
       .where(eq(uploads.id, upload.id))
       .returning();
 
-    return { upload: updated, account };
+    return { upload: updated, account, deduplicated: false };
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Storage provider initialization failed';

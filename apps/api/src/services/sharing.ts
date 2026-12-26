@@ -265,7 +265,7 @@ export async function consumeShareDownload(
         eq(shares.isActive, true),
         or(isNull(shares.maxDownloads), lt(shares.accessCount, shares.maxDownloads)),
       )
-    : eq(shares.id, shareId);
+    : and(eq(shares.id, shareId), eq(shares.isActive, true));
   const [updated] = await db
     .update(shares)
     .set({
