@@ -6,8 +6,12 @@ const mockState = vi.hoisted(() => ({
   accountRow: { id: 'acc-1', provider: 'google_drive', userId: 'user-1' } as Record<string, unknown> | null,
   existingFileId: null as string | null,
   existingByProvider: null as Record<string, unknown> | null,
+  refetchedByProvider: null as Record<string, unknown> | null,
   insertedFiles: [] as Array<Record<string, unknown>>,
   uploadUpdates: [] as Array<Record<string, unknown>>,
+  accountQuotaUpdates: [] as Array<Record<string, unknown>>,
+  onConflictDoNothingCalled: false,
+  simulateInsertConflict: false,
   dedupResult: null as { upload: Record<string, unknown>; account: Record<string, unknown>; deduplicated: boolean } | null,
   adapter: {
     initUpload: vi.fn(),
@@ -34,26 +38,44 @@ vi.mock('../db/index.js', () => {
       if (idx === 0) return makeChain(mockState.staleUploads);
       if (idx === 1) return makeChain(mockState.accountRow ? [mockState.accountRow] : []);
       if (idx === 2) {
+        if (mockState.refetchedByProvider) return makeChain([mockState.refetchedByProvider]);
         return makeChain(
           mockState.existingFileId
             ? [{ id: 'up-1', fileId: mockState.existingFileId }]
             : [{ id: 'up-1', fileId: null }],
         );
       }
-      return makeChain(mockState.existingByProvider ? [mockState.existingByProvider] : []);
+      if (idx === 3) return makeChain(mockState.existingByProvider ? [mockState.existingByProvider] : []);
+      return makeChain(mockState.refetchedByProvider ? [mockState.refetchedByProvider] : []);
     }),
     insert: vi.fn(() => ({
-      values: vi.fn((vals: Record<string, unknown>) => ({
-        returning: vi.fn(async () => {
+      values: vi.fn((vals: Record<string, unknown>) => {
+        const execInsert = () => {
+          if (mockState.simulateInsertConflict) {
+            return [];
+          }
           const row = { id: 'file-1', ...vals };
           mockState.insertedFiles.push(row);
           return [row];
-        }),
-      })),
+        };
+        return {
+          returning: vi.fn(async () => execInsert()),
+          onConflictDoNothing: vi.fn(() => {
+            mockState.onConflictDoNothingCalled = true;
+            return {
+              returning: vi.fn(async () => execInsert()),
+            };
+          }),
+        };
+      }),
     })),
     update: vi.fn(() => ({
       set: vi.fn((vals: Record<string, unknown>) => {
-        mockState.uploadUpdates.push(vals);
+        if ('quotaUsedBytes' in vals) {
+          mockState.accountQuotaUpdates.push(vals);
+        } else {
+          mockState.uploadUpdates.push(vals);
+        }
         return { where: vi.fn(async () => []) };
       }),
     })),
@@ -84,8 +106,9 @@ vi.mock('../services/routing.js', async (importOriginal) => {
   };
 });
 
+import { getDb } from '../db/index.js';
 import { checkCsrfOrigin } from '../middleware/auth.js';
-import { initiateUpload, reconcileStaleUploads } from '../services/uploads.js';
+import { finalizeUploadRecord, initiateUpload, reconcileStaleUploads } from '../services/uploads.js';
 import type { AppContext } from '../types/hono.js';
 
 function fakeContext(method: string, headers: Record<string, string>): AppContext {
@@ -141,8 +164,12 @@ describe('Upload idempotency and reconciliation', () => {
     mockState.accountRow = { id: 'acc-1', provider: 'google_drive', userId: 'user-1' };
     mockState.existingFileId = null;
     mockState.existingByProvider = null;
+    mockState.refetchedByProvider = null;
     mockState.insertedFiles = [];
     mockState.uploadUpdates = [];
+    mockState.accountQuotaUpdates = [];
+    mockState.onConflictDoNothingCalled = false;
+    mockState.simulateInsertConflict = false;
     mockState.adapter.initUpload.mockReset();
     mockState.adapter.abortUpload.mockReset();
     mockState.adapter.findUploadFile.mockReset();
@@ -298,5 +325,132 @@ describe('Upload idempotency and reconciliation', () => {
         (u) => u.status === 'failed' && u.reservedBytes === 0 && u.errorCode === 'PROVIDER_UNAVAILABLE',
       ),
     ).toBe(true);
+  });
+
+  it('should not deduct quota twice when finalizeUploadRecord finds an existing provider file', async () => {
+    mockState.existingByProvider = {
+      id: 'existing-file-1',
+      storageAccountId: 'acc-1',
+      providerFileId: 'drive-existing',
+      sizeBytes: 1024,
+    };
+    const db = getDb();
+    await finalizeUploadRecord(
+      db,
+      {
+        id: 'up-1',
+        userId: 'user-1',
+        folderId: null,
+        storageAccountId: 'acc-1',
+        fileName: 'dup.bin',
+        mimeType: 'application/octet-stream',
+        expectedSizeBytes: 1024,
+        uploadedBytes: 1024,
+        reservedBytes: 1024,
+        providerUploadId: 'session',
+        providerKey: null,
+        partsJson: [],
+        status: 'processing',
+        errorCode: null,
+        errorMessage: null,
+        fileId: null,
+        idempotencyKey: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        providerFileId: 'drive-existing',
+        name: 'dup.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: 1024,
+      },
+      1024,
+    );
+
+    expect(mockState.accountQuotaUpdates).toHaveLength(0);
+  });
+
+  it('should handle concurrent file insert conflict via onConflictDoNothing without deducting quota twice', async () => {
+    mockState.accountRow = null;
+    mockState.simulateInsertConflict = true;
+    mockState.refetchedByProvider = {
+      id: 'existing-race-file',
+      storageAccountId: 'acc-1',
+      providerFileId: 'drive-race',
+      sizeBytes: 2048,
+    };
+    const db = getDb();
+    const res = await finalizeUploadRecord(
+      db,
+      {
+        id: 'up-1',
+        userId: 'user-1',
+        folderId: null,
+        storageAccountId: 'acc-1',
+        fileName: 'race.bin',
+        mimeType: 'application/octet-stream',
+        expectedSizeBytes: 2048,
+        uploadedBytes: 2048,
+        reservedBytes: 2048,
+        providerUploadId: 'session',
+        providerKey: null,
+        partsJson: [],
+        status: 'processing',
+        errorCode: null,
+        errorMessage: null,
+        fileId: null,
+        idempotencyKey: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        providerFileId: 'drive-race',
+        name: 'race.bin',
+        mimeType: 'application/octet-stream',
+        sizeBytes: 2048,
+      },
+      2048,
+    );
+
+    expect(mockState.onConflictDoNothingCalled).toBe(true);
+    expect(mockState.accountQuotaUpdates).toHaveLength(0);
+    expect(res.id).toBe('existing-race-file');
+  });
+
+  it('should skip Google Drive calls when reconciling an upload on a disconnected account', async () => {
+    mockState.accountRow = {
+      id: 'acc-disc',
+      provider: 'google_drive',
+      userId: 'user-1',
+      status: 'disconnected',
+    };
+    mockState.staleUploads = [
+      {
+        id: 'up-disc',
+        userId: 'user-1',
+        folderId: null,
+        storageAccountId: 'acc-disc',
+        fileName: 'gone.bin',
+        mimeType: 'application/octet-stream',
+        expectedSizeBytes: 500,
+        uploadedBytes: 100,
+        reservedBytes: 500,
+        providerUploadId: 'https://drive.example/session-disc',
+        providerKey: null,
+        status: 'uploading',
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    ];
+
+    const count = await reconcileStaleUploads(0);
+    expect(count).toBe(1);
+    expect(mockState.adapter.findUploadFile).not.toHaveBeenCalled();
+    expect(mockState.uploadUpdates[0]).toMatchObject({
+      status: 'failed',
+      reservedBytes: 0,
+      errorCode: 'PROVIDER_UNAVAILABLE',
+    });
   });
 });

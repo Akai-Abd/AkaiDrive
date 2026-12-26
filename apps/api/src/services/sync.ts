@@ -1,4 +1,4 @@
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq, lt, ne, or, sql } from 'drizzle-orm';
 import type { ConflictResolution } from '@akaidrive/shared';
 import { getDb } from '../db/index.js';
 import { files, storageAccounts, syncJobs } from '../db/schema.js';
@@ -7,6 +7,34 @@ import { getFileExtension, splitFileName } from '../lib/validation.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import { isAuthExpiredError } from './google-oauth.js';
 import { getRecycleRetentionDays } from './settings.js';
+
+const SYNC_LEASE_MS = 10 * 60 * 1000;
+
+export async function recoverStaleSyncs(leaseMs = SYNC_LEASE_MS): Promise<number> {
+  const db = getDb();
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - leaseMs);
+  const staleAccounts = await db
+    .select({ id: storageAccounts.id })
+    .from(storageAccounts)
+    .where(and(eq(storageAccounts.status, 'syncing'), lt(storageAccounts.updatedAt, cutoff)))
+    .limit(20);
+
+  if (staleAccounts.length === 0) return 0;
+
+  await db.batch([
+    db
+      .update(storageAccounts)
+      .set({ status: 'error', lastError: 'Previous sync timed out', updatedAt: now })
+      .where(and(eq(storageAccounts.status, 'syncing'), lt(storageAccounts.updatedAt, cutoff))),
+    db
+      .update(syncJobs)
+      .set({ status: 'failed', finishedAt: now })
+      .where(and(eq(syncJobs.status, 'running'), lt(syncJobs.startedAt, cutoff))),
+  ]);
+
+  return staleAccounts.length;
+}
 
 export async function syncStorageAccount(
   accountId: string,
@@ -28,7 +56,8 @@ export async function syncStorageAccount(
   if (account.status === 'disconnected') {
     throw new Error('Storage account is disconnected');
   }
-  if (account.status === 'syncing') {
+  const staleSyncCutoff = new Date(Date.now() - SYNC_LEASE_MS);
+  if (account.status === 'syncing' && (!account.updatedAt || account.updatedAt > staleSyncCutoff)) {
     throw new Error('Synchronization is already in progress for this account');
   }
 
@@ -38,8 +67,8 @@ export async function syncStorageAccount(
     .where(
       and(
         eq(storageAccounts.id, account.id),
-        ne(storageAccounts.status, 'syncing'),
         ne(storageAccounts.status, 'disconnected'),
+        or(ne(storageAccounts.status, 'syncing'), lt(storageAccounts.updatedAt, staleSyncCutoff)),
       ),
     )
     .returning({ id: storageAccounts.id });
@@ -134,7 +163,7 @@ export async function syncStorageAccount(
             providerModifiedAt: remote.modifiedAt ?? new Date(),
             status: 'active' as const,
           };
-          pendingWrites.push(db.insert(files).values(newRecord));
+          pendingWrites.push(db.insert(files).values(newRecord).onConflictDoNothing());
           existingByProviderId.set(remote.providerFileId, {
             id: '',
             providerEtag: null,
@@ -380,31 +409,75 @@ export async function resolveConflict(
     throw new Error('Storage account is disconnected; cannot create a second copy');
   }
 
-  const adapter = await createProviderAdapter(account);
-  if (!adapter.copy) {
-    throw new Error('Storage provider does not support duplicating files for save_both');
-  }
-  const copied = await adapter.copy(file.providerFileId, copyName);
-
-  const [updated] = await db
+  const [claimed] = await db
     .update(files)
     .set({ status: 'active', conflictDataJson: null, updatedAt: new Date() })
-    .where(eq(files.id, file.id))
+    .where(and(eq(files.id, file.id), eq(files.userId, userId), eq(files.status, 'conflict')))
     .returning();
 
-  await db.insert(files).values({
-    userId: file.userId,
-    folderId: file.folderId,
-    storageAccountId: file.storageAccountId,
-    providerFileId: copied.providerFileId,
-    name: copyName,
-    mimeType: copied.mimeType || file.mimeType,
-    extension: getFileExtension(copyName),
-    sizeBytes: copied.sizeBytes || conflict.providerSizeBytes || file.sizeBytes,
-    checksum: copied.checksum ?? conflict.providerChecksum ?? file.checksum,
-    providerModifiedAt: copied.modifiedAt ?? new Date(),
-    status: 'active',
-  });
+  if (!claimed) {
+    throw new Error('Conflict is already being resolved');
+  }
 
-  return updated;
+  const restoreConflict = async () => {
+    try {
+      await db
+        .update(files)
+        .set({ status: 'conflict', conflictDataJson: file.conflictDataJson, updatedAt: new Date() })
+        .where(eq(files.id, file.id));
+    } catch {
+      // Best-effort rollback; leave original error to propagate to caller.
+    }
+  };
+
+  const adapter = await createProviderAdapter(account);
+  if (!adapter.copy) {
+    await restoreConflict();
+    throw new Error('Storage provider does not support duplicating files for save_both');
+  }
+
+  let copied;
+  try {
+    copied = await adapter.copy(file.providerFileId, copyName);
+  } catch (err) {
+    await restoreConflict();
+    throw err;
+  }
+
+  const copySizeBytes = copied.sizeBytes || conflict.providerSizeBytes || file.sizeBytes;
+  const now = new Date();
+  try {
+    await db.batch([
+      db
+        .insert(files)
+        .values({
+          userId: file.userId,
+          folderId: file.folderId,
+          storageAccountId: file.storageAccountId,
+          providerFileId: copied.providerFileId,
+          name: copyName,
+          mimeType: copied.mimeType || file.mimeType,
+          extension: getFileExtension(copyName),
+          sizeBytes: copySizeBytes,
+          checksum: copied.checksum ?? conflict.providerChecksum ?? file.checksum,
+          providerModifiedAt: copied.modifiedAt ?? now,
+          status: 'active',
+        })
+        .onConflictDoNothing(),
+      db
+        .update(storageAccounts)
+        .set({
+          quotaUsedBytes: sql`coalesce(${storageAccounts.quotaUsedBytes}, 0) + ${copySizeBytes}`,
+          quotaAvailableBytes: sql`CASE WHEN ${storageAccounts.quotaAvailableBytes} IS NOT NULL THEN max(0, ${storageAccounts.quotaAvailableBytes} - ${copySizeBytes}) ELSE NULL END`,
+          updatedAt: now,
+        })
+        .where(sql`${storageAccounts.id} = ${file.storageAccountId} AND changes() > 0`),
+    ]);
+  } catch (err) {
+    await adapter.delete(copied.providerFileId).catch(() => undefined);
+    await restoreConflict();
+    throw err;
+  }
+
+  return claimed;
 }

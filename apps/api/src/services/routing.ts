@@ -265,7 +265,7 @@ export async function reserveDestinationAndCreateUpload(
     );
 
     const expiresAt = new Date(Date.now() + RESERVATION_TTL_MS);
-    const insertUploadQuery = db
+    const [uploadRow] = await db
       .insert(uploads)
       .values({
         userId: input.userId,
@@ -281,31 +281,6 @@ export async function reserveDestinationAndCreateUpload(
         expiresAt,
       })
       .returning();
-
-    let uploadRow: typeof uploads.$inferSelect;
-    if (input.policy === 'round_robin' && !input.manualAccountId) {
-      const [insertedRows] = await db.batch([
-        insertUploadQuery,
-        db
-          .insert(routingState)
-          .values({
-            userId: input.userId,
-            lastRoundRobinAccountId: selected.accountId,
-            updatedAt: now,
-          })
-          .onConflictDoUpdate({
-            target: routingState.userId,
-            set: {
-              lastRoundRobinAccountId: selected.accountId,
-              updatedAt: now,
-            },
-          }),
-      ]);
-      uploadRow = insertedRows[0];
-    } else {
-      const [inserted] = await insertUploadQuery;
-      uploadRow = inserted;
-    }
 
     const selectedAccount = lockedAccounts.find((a) => a.id === selected.accountId)!;
 
@@ -340,6 +315,23 @@ export async function reserveDestinationAndCreateUpload(
         excludedIds.add(selected.accountId);
         continue;
       }
+    }
+
+    if (input.policy === 'round_robin' && !input.manualAccountId) {
+      await db
+        .insert(routingState)
+        .values({
+          userId: input.userId,
+          lastRoundRobinAccountId: selected.accountId,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: routingState.userId,
+          set: {
+            lastRoundRobinAccountId: selected.accountId,
+            updatedAt: now,
+          },
+        });
     }
 
     return { upload: uploadRow, account: selectedAccount, deduplicated: false };

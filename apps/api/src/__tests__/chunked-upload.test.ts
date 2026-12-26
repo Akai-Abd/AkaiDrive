@@ -14,6 +14,7 @@ const mockState = vi.hoisted(() => ({
   }>,
   abortCalls: 0,
   failChunkWith503: false,
+  simulateChunkClaimConflict: false,
 }));
 
 vi.mock('../db/index.js', () => {
@@ -54,6 +55,12 @@ vi.mock('../db/index.js', () => {
     update: vi.fn(() => ({
       set: vi.fn((vals: Record<string, unknown>) => ({
         where: vi.fn(() => {
+          if (mockState.simulateChunkClaimConflict) {
+            return {
+              returning: vi.fn(async () => []),
+              then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+            };
+          }
           if (mockState.uploadRow && ('uploadedBytes' in vals || 'status' in vals)) {
             mockState.uploadRow = { ...mockState.uploadRow, ...vals };
           }
@@ -74,6 +81,9 @@ vi.mock('../db/index.js', () => {
         mockState.fileRow = created;
         return {
           returning: vi.fn(async () => [created]),
+          onConflictDoNothing: vi.fn(() => ({
+            returning: vi.fn(async () => [created]),
+          })),
           then: (resolve: (v: unknown[]) => void) => Promise.resolve([created]).then(resolve),
         };
       }),
@@ -174,6 +184,7 @@ describe('PUT /api/uploads/:id/chunk', () => {
     mockState.uploadChunkCalls = [];
     mockState.abortCalls = 0;
     mockState.failChunkWith503 = false;
+    mockState.simulateChunkClaimConflict = false;
     mockState.fileRow = null;
     mockState.accountRow = {
       id: '22222222-2222-4222-8222-222222222222',
@@ -308,5 +319,29 @@ describe('PUT /api/uploads/:id/chunk', () => {
     });
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: { code: string } }).error.code).toBe('INVALID_CHUNK_SIZE');
+  });
+
+  it('should reject overlapping chunk upload on an uploading session with 409', async () => {
+    const app = buildApp();
+    mockState.simulateChunkClaimConflict = true;
+    mockState.uploadRow = {
+      ...mockState.uploadRow!,
+      status: 'uploading',
+      uploadedBytes: 256 * 1024,
+    };
+    mockState.selectQueue.push([AUTH_ROW], [mockState.uploadRow!], [mockState.accountRow!]);
+    const res = await app.request(`/api/uploads/${UPLOAD_ID}/chunk`, {
+      method: 'PUT',
+      headers: {
+        ...SESSION_HEADERS,
+        'x-chunk-start': String(256 * 1024),
+        'x-chunk-final': '0',
+        'content-length': String(256 * 1024),
+      },
+      body: new Uint8Array(256 * 1024),
+    });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe('UPLOAD_CONFLICT');
+    expect(mockState.uploadChunkCalls).toHaveLength(0);
   });
 });

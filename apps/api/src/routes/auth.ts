@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull } from 'drizzle-orm';
+import { and, eq, gt, isNull, ne } from 'drizzle-orm';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import { getEnv } from '../config/env.js';
@@ -347,7 +347,11 @@ export function registerAuthRoutes(app: AppHono): void {
     });
   });
 
-  app.post('/api/auth/change-password', requireSession, async (c) => {
+  app.post(
+    '/api/auth/change-password',
+    rateLimit({ bucket: 'auth-change-password', maxRequests: 10, windowSeconds: 300 }),
+    requireSession,
+    async (c) => {
     const schema = z.object({
       currentPassword: z.string().optional(),
       newPassword: z.string().min(8, 'New password must be at least 8 characters').max(128),
@@ -384,15 +388,27 @@ export function registerAuthRoutes(app: AppHono): void {
     }
 
     const newHash = await hashPassword(parsed.data.newPassword);
-    await db
-      .update(users)
-      .set({ passwordHash: newHash, updatedAt: new Date() })
-      .where(eq(users.id, user.id));
+    const rawToken = getCookie(c, SESSION_COOKIE_NAME);
+    const currentTokenHash = rawToken ? await sha256Hex(rawToken) : null;
+    const now = new Date();
+    await db.batch([
+      db.update(users).set({ passwordHash: newHash, updatedAt: now }).where(eq(users.id, user.id)),
+      db
+        .delete(sessions)
+        .where(
+          currentTokenHash
+            ? and(eq(sessions.userId, user.id), ne(sessions.tokenHash, currentTokenHash))
+            : eq(sessions.userId, user.id),
+        ),
+    ]);
 
     return c.json({ success: true, data: { updated: true } });
   });
 
-  app.get('/api/auth/verify-email', async (c) => {
+  app.get(
+    '/api/auth/verify-email',
+    rateLimit({ bucket: 'auth-verify-email', maxRequests: 20, windowSeconds: 300 }),
+    async (c) => {
     const env = getEnv();
     const token = c.req.query('token');
     if (!token) {
@@ -477,7 +493,10 @@ export function registerAuthRoutes(app: AppHono): void {
     return c.json({ success: true, data: { sent: true } });
   });
 
-  app.post('/api/auth/reset-password', async (c) => {
+  app.post(
+    '/api/auth/reset-password',
+    rateLimit({ bucket: 'auth-reset-password', maxRequests: 10, windowSeconds: 300 }),
+    async (c) => {
     const schema = z.object({
       token: z.string().min(1),
       password: z.string().min(8).max(128),
@@ -629,7 +648,7 @@ export function registerAuthRoutes(app: AppHono): void {
         .limit(1);
 
       if (!user) {
-        if (profile.email_verified === false) {
+        if (profile.email_verified !== true) {
           return c.redirect(`${env.APP_URL}/login?error=unverified_google_email`);
         }
         [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);

@@ -20,13 +20,28 @@ Release headings reflect the product release versions tracked in `AkaiDrive.md` 
 - Updated `UploadContext.tsx` retry flow to clear `cancelledRef`, reset `uploadId`, and best-effort cancel the previous upload session before re-queueing.
 
 ### Fixed
+- Scoped `DELETE /api/folders/:id` provider trashing to the folder owner's files (`eq(files.userId, userId)`) and detached collaborators' files to root (`folderId: null`) inside the same `db.batch` so deleting a folder never trashes or hides another user's Drive file (`apps/api/src/routes/files.ts`).
+- Moved the `round_robin` cursor upsert in `reserveDestinationAndCreateUpload` after the oversubscription backoff check so backed-off accounts do not advance `lastRoundRobinAccountId` (`apps/api/src/services/routing.ts`).
+- Guarded `finalizeUploadRecord` quota updates with `changes() > 0` inside `db.batch` and skipped quota deduction when a file already exists, preventing double quota subtraction under concurrent finalization (`apps/api/src/services/uploads.ts`).
+- Added `.onConflictDoNothing()` on `files` inserts in `syncStorageAccount` and `finalizeUploadRecord` (with refetch on conflict) so concurrent sync/upload races do not fail batches or stall uploads (`apps/api/src/services/sync.ts`, `apps/api/src/services/uploads.ts`).
+- Atomically claimed `save_both` conflict rows, batched copy insertion with quota accounting, and rolled back conflict state (plus best-effort remote copy cleanup) on batch failure (`apps/api/src/services/sync.ts`).
+- Skipped Google Drive calls in `reconcileStaleUploads` for `disconnected` accounts so empty credentials do not overwrite status to `auth_expired`, and failed expired uploads directly (`apps/api/src/services/uploads.ts`).
+- Added a 10-minute stale `syncing` lease in `syncStorageAccount` and a scheduled `recoverStaleSyncs()` pass in the 15-minute Cron trigger so crashed syncs cannot permanently lock an account (`apps/api/src/services/sync.ts`, `apps/api/src/worker.ts`).
+- Atomically claimed chunk upload slots (`status: 'processing'`) for both `queued` and `uploading` sessions before calling Google Drive, preventing overlapping retries from racing on the same offset (`apps/api/src/services/uploads.ts`).
+- Added regression tests covering all review fixes (`9` test files / `60` tests total).
 - Prevented concurrent duplicate sync runs via atomic status claiming (`status !== 'syncing'` and `status !== 'disconnected'`) and cleared `syncCursor` when disconnecting or reconnecting a disconnected Google Drive account (`apps/api/src/services/sync.ts`, `apps/api/src/routes/storage.ts`, `apps/api/src/routes/auth.ts`).
 - Prevented remote file deletion and double quota refunds when deleting or cron-purging a `files` row whose `(storage_account_id, provider_file_id)` is still referenced by another row (`apps/api/src/routes/files.ts`, `apps/api/src/worker.ts`).
 - Fixed concurrent upload quota reservation ordering in `apps/api/src/services/routing.ts` by scoping overlap checks deterministically by `(createdAt, id)` and hardened `initiateUpload` deduplication when an existing record is still `preparing`.
 - Restricted `cleanupExpiredUploads` to zero-byte/queued/preparing rows so partial uploads (`uploadedBytes > 0`) are reconciled solely by `reconcileStaleUploads`, and handled expired auth failures cleanly on stale uploads (`apps/api/src/services/uploads.ts`).
 - Filtered `getUserAccessForFolder` queries to non-null folder permissions and non-deleted owner folders (`apps/api/src/services/sharing.ts`).
 
+### Removed
+- Removed dead duplicate-file reference checks (`hasOtherFileReference`, `remoteDeletedKeys`, `otherRefs`/`sharedElsewhere`) from single/bulk permanent deletes and cron recycle-bin purge now that `files_storage_provider_id_idx` enforces uniqueness on `(storage_account_id, provider_file_id)` (`apps/api/src/routes/files.ts`, `apps/api/src/worker.ts`).
+
 ### Security
+- Required Google OAuth `email_verified === true` (rejecting missing/undefined claims) before matching or creating an account (`apps/api/src/routes/auth.ts`).
+- Added `rateLimit` to `GET /api/auth/verify-email` (`20` / `5` min) and `POST /api/auth/reset-password` (`10` / `5` min) (`apps/api/src/routes/auth.ts`).
+- Added `rateLimit` (`10` requests / `5` min) to `POST /api/auth/change-password` and atomically revoked all other active sessions for the user in the same `db.batch` as the password update (`apps/api/src/routes/auth.ts`).
 - Hardened Google OAuth email collision handling in `apps/api/src/routes/auth.ts`: refuse linking to verified password accounts, and when claiming an unverified password account clear `passwordHash`, revoke existing sessions, and mark email verified atomically via `db.batch`.
 - Enforced parent folder ownership checks on folder moves and blocked non-owners from moving files to root or into another user's folder (`apps/api/src/routes/files.ts`).
 - Expanded unsafe inline MIME detection (including XML/`+xml` types) and added `Content-Security-Policy: sandbox` for non-PDF inline responses in `apps/api/src/services/sharing.ts`, plus `sandbox=""` on text preview iframes in `apps/web/src/pages/PublicSharePage.tsx`.

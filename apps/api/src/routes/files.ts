@@ -32,27 +32,6 @@ function likeLower(column: AnyColumn, pattern: string): SQL {
   return sql`lower(${column}) like ${pattern.toLowerCase()} escape '\\'`;
 }
 
-async function hasOtherFileReference(
-  db: Database,
-  file: Pick<typeof files.$inferSelect, 'id' | 'storageAccountId' | 'providerFileId'>,
-  excludingIds: string[] = [file.id],
-): Promise<boolean> {
-  const rows = await db
-    .select({ id: files.id })
-    .from(files)
-    .where(
-      and(
-        eq(files.storageAccountId, file.storageAccountId),
-        eq(files.providerFileId, file.providerFileId),
-        excludingIds.length === 1
-          ? ne(files.id, excludingIds[0])
-          : sql`${files.id} NOT IN (${sql.join(excludingIds.map((id) => sql`${id}`), sql`, `)})`,
-      ),
-    )
-    .limit(1);
-  return rows.length > 0;
-}
-
 async function fetchAccountMap(accountIds: string[], db: Database) {
   const uniqueIds = Array.from(new Set(accountIds));
   if (uniqueIds.length === 0) return new Map<string, typeof storageAccounts.$inferSelect>();
@@ -329,21 +308,26 @@ export function registerFileRoutes(app: AppHono): void {
     const activeInFolders = await db
       .select()
       .from(files)
-      .where(and(inArray(files.folderId, folderIds), eq(files.status, 'active')));
+      .where(and(inArray(files.folderId, folderIds), eq(files.userId, userId), eq(files.status, 'active')));
     await setFilesTrashedOnProvider(activeInFolders, true, db);
 
     const retentionDays = await getRecycleRetentionDays(db);
     const now = new Date();
     const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
 
-    const folderUpdate = db
-      .update(folders)
-      .set({ deletedAt: now, updatedAt: now })
-      .where(and(eq(folders.userId, userId), inArray(folders.id, folderIds)));
-
+    const batchUpdates = [
+      db
+        .update(folders)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(and(eq(folders.userId, userId), inArray(folders.id, folderIds))),
+      // Detach collaborators' files to their root so deleting the folder never trashes or hides another user's Drive file.
+      db
+        .update(files)
+        .set({ folderId: null, updatedAt: now })
+        .where(and(inArray(files.folderId, folderIds), ne(files.userId, userId))),
+    ];
     if (activeInFolders.length > 0) {
-      await db.batch([
-        folderUpdate,
+      batchUpdates.push(
         db
           .update(files)
           .set({
@@ -354,10 +338,9 @@ export function registerFileRoutes(app: AppHono): void {
             updatedAt: now,
           })
           .where(inArray(files.id, activeInFolders.map((f) => f.id))),
-      ]);
-    } else {
-      await folderUpdate;
+      );
     }
+    await db.batch(batchUpdates as [typeof batchUpdates[0], ...typeof batchUpdates]);
 
     return c.json({ success: true, data: { deletedFolderIds: folderIds } });
   });
@@ -714,24 +697,17 @@ export function registerFileRoutes(app: AppHono): void {
 
     const deletedFiles: typeof owned = [];
     const refundCandidates: typeof owned = [];
-    const remoteDeletedKeys = new Set<string>();
     for (let i = 0; i < owned.length; i += 5) {
       await Promise.all(
         owned.slice(i, i + 5).map(async (file) => {
           const account = accountMap.get(file.storageAccountId);
-          const refKey = `${file.storageAccountId}:${file.providerFileId}`;
           if (file.status !== 'missing' && account && account.status !== 'disconnected') {
             try {
-              const sharedElsewhere = await hasOtherFileReference(db, file, ownedIds);
-              if (!sharedElsewhere && !remoteDeletedKeys.has(refKey)) {
-                remoteDeletedKeys.add(refKey);
-                const adapter = await createProviderAdapter(account);
-                await adapter.delete(file.providerFileId);
-                refundCandidates.push(file);
-              }
+              const adapter = await createProviderAdapter(account);
+              await adapter.delete(file.providerFileId);
+              refundCandidates.push(file);
               deletedFiles.push(file);
             } catch (err) {
-              remoteDeletedKeys.delete(refKey);
               if (isAuthExpiredError(err)) {
                 deletedFiles.push(file);
               }
@@ -881,32 +857,28 @@ export function registerFileRoutes(app: AppHono): void {
       .where(eq(storageAccounts.id, existing.storageAccountId))
       .limit(1);
 
-    let sharedElsewhere = false;
     if (existing.status !== 'missing' && account && account.status !== 'disconnected') {
-      sharedElsewhere = await hasOtherFileReference(db, existing);
-      if (!sharedElsewhere) {
-        try {
-          const adapter = await createProviderAdapter(account);
-          await adapter.delete(existing.providerFileId);
-        } catch (err) {
-          if (!isAuthExpiredError(err)) {
-            return c.json(
-              {
-                success: false,
-                error: {
-                  code: 'PROVIDER_UNAVAILABLE',
-                  message: err instanceof Error ? err.message : 'Failed to delete file from Google Drive',
-                },
+      try {
+        const adapter = await createProviderAdapter(account);
+        await adapter.delete(existing.providerFileId);
+      } catch (err) {
+        if (!isAuthExpiredError(err)) {
+          return c.json(
+            {
+              success: false,
+              error: {
+                code: 'PROVIDER_UNAVAILABLE',
+                message: err instanceof Error ? err.message : 'Failed to delete file from Google Drive',
               },
-              502,
-            );
-          }
+            },
+            502,
+          );
         }
       }
     }
 
     await db.delete(files).where(eq(files.id, id));
-    if (existing.status !== 'missing' && !sharedElsewhere) {
+    if (existing.status !== 'missing') {
       await refundAccountQuotas(db, [existing]);
     }
 

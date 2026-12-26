@@ -45,7 +45,7 @@
 | 🔐 **Security & Auth** | Email/password (`PBKDF2-SHA256`), **Google OAuth** sign-in, encrypted OAuth refresh tokens (**`AES-256-GCM`**), HTTP-only `SameSite=Lax` sessions, CSRF Origin enforcement, and Cloudflare Cache API rate limiting (`429`). |
 | 🤝 **Sharing & RBAC** | Public share links (optional min 8-char password protection, expiration, download toggles, sandboxed inline previews), private user folder/file permissions (`viewer` / `editor` with recursive inheritance), admin user management, and Google Drive access approvals. |
 | 🛠️ **Developer Upload API** | Scoped bearer API keys (`akd_live_...`, SHA-256 hashed) with **`POST /api/v1/uploads`** for automated scripts and backups. |
-| 🔄 **Sync, Cron & Email** | On-demand Google Drive change-cursor sync with conflict detection, 15-minute Cloudflare Cron Trigger (`reconcileStaleUploads`, `cleanupExpiredUploads`, `purgeExpiredRecycleBin`), and zero-cost Gmail delivery via Google Apps Script webhook. |
+| 🔄 **Sync, Cron & Email** | On-demand Google Drive change-cursor sync with conflict detection, 15-minute Cloudflare Cron Trigger (`reconcileStaleUploads`, `cleanupExpiredUploads`, `recoverStaleSyncs`, `purgeExpiredRecycleBin`), and zero-cost Gmail delivery via Google Apps Script webhook. |
 
 ---
 
@@ -92,7 +92,7 @@ sequenceDiagram
 - **Backend & Edge Runtime (`apps/api`)**: Hono 4, Zod validation, WebCrypto (`PBKDF2`, `AES-256-GCM`, `HMAC-SHA256`, `SHA-256`), Cloudflare Workers + Workers Static Assets + Cron Triggers (`*/15 * * * *`).
 - **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`14` tables: `users`, `sessions`, `password_reset_tokens`, `settings`, `storage_accounts`, `routing_state`, `folders`, `files`, `uploads`, `api_keys`, `shares`, `permissions`, `activities`, `sync_jobs`).
 - **Shared Contract (`packages/shared`)**: Shared TypeScript domain types, preview MIME resolvers, and helpers.
-- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`9` test suites / `49` unit & integration tests).
+- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`9` test suites / `60` unit & integration tests).
 
 ---
 
@@ -175,7 +175,7 @@ npm run dev
 
 ```bash
 npm run typecheck   # TypeScript checks across @akaidrive/shared, @akaidrive/api, @akaidrive/web
-npm test            # Vitest suite (9 files, 49 tests)
+npm test            # Vitest suite (9 files, 60 tests)
 npm run build       # @akaidrive/shared + Worker bundle + route-split SPA assets
 ```
 

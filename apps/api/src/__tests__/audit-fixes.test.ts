@@ -6,6 +6,9 @@ const testState = vi.hoisted(() => ({
   updates: [] as Array<Record<string, unknown>>,
   inserts: [] as Array<Record<string, unknown>>,
   deletes: [] as Array<unknown>,
+  claimReturnsEmpty: false,
+  batchShouldThrow: false,
+  onConflictDoNothingCalls: 0,
   adapter: {
     initUpload: vi.fn(),
     uploadChunk: vi.fn(),
@@ -51,6 +54,13 @@ vi.mock('../db/index.js', () => {
         return {
           returning: vi.fn(async () => [row]),
           onConflictDoUpdate: vi.fn(async () => [row]),
+          onConflictDoNothing: vi.fn(() => {
+            testState.onConflictDoNothingCalls += 1;
+            return {
+              returning: vi.fn(async () => [row]),
+              then: (resolve: (v: unknown[]) => void) => Promise.resolve([row]).then(resolve),
+            };
+          }),
           then: (resolve: (v: unknown[]) => void) => Promise.resolve([row]).then(resolve),
         };
       }),
@@ -60,21 +70,25 @@ vi.mock('../db/index.js', () => {
         testState.updates.push(vals);
         return {
           where: vi.fn(() => ({
-            returning: vi.fn(async () => [
-              {
-                id: 'id-1',
-                userId: '11111111-1111-4111-8111-111111111111',
-                folderId: null,
-                storageAccountId: '11111111-1111-4111-8111-111111111112',
-                fileName: 'hello.txt',
-                mimeType: 'text/plain',
-                expectedSizeBytes: 5,
-                uploadedBytes: 0,
-                reservedBytes: 5,
-                providerUploadId: 'https://drive.example/session',
-                ...vals,
-              },
-            ]),
+            returning: vi.fn(async () =>
+              testState.claimReturnsEmpty
+                ? []
+                : [
+                    {
+                      id: 'id-1',
+                      userId: '11111111-1111-4111-8111-111111111111',
+                      folderId: null,
+                      storageAccountId: '11111111-1111-4111-8111-111111111112',
+                      fileName: 'hello.txt',
+                      mimeType: 'text/plain',
+                      expectedSizeBytes: 5,
+                      uploadedBytes: 0,
+                      reservedBytes: 5,
+                      providerUploadId: 'https://drive.example/session',
+                      ...vals,
+                    },
+                  ],
+            ),
             then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
           })),
         };
@@ -89,7 +103,12 @@ vi.mock('../db/index.js', () => {
         };
       }),
     })),
-    batch: vi.fn(async (queries: Promise<unknown>[]) => Promise.all(queries)),
+    batch: vi.fn(async (queries: Promise<unknown>[]) => {
+      if (testState.batchShouldThrow) {
+        throw new Error('D1 batch failed');
+      }
+      return Promise.all(queries);
+    }),
   };
 
   return {
@@ -128,6 +147,9 @@ describe('Audit fixes verification', () => {
     testState.updates = [];
     testState.inserts = [];
     testState.deletes = [];
+    testState.claimReturnsEmpty = false;
+    testState.batchShouldThrow = false;
+    testState.onConflictDoNothingCalls = 0;
     Object.values(testState.adapter).forEach((fn) => fn.mockReset());
   });
 
@@ -487,6 +509,64 @@ describe('Audit fixes verification', () => {
     expect(testState.adapter.copy).toHaveBeenCalledWith('drive-orig-id', 'notes (provider copy).txt');
     expect(testState.inserts).toHaveLength(1);
     expect(testState.inserts[0].providerFileId).toBe('drive-copy-id');
+    expect(testState.updates.some((u) => 'quotaUsedBytes' in u)).toBe(true);
+  });
+
+  it('should reject concurrent save_both when conflict row was already claimed', async () => {
+    testState.claimReturnsEmpty = true;
+    testState.selectQueue = [
+      [
+        {
+          id: '33333333-3333-4333-8333-333333333333',
+          userId: '11111111-1111-4111-8111-111111111111',
+          storageAccountId: '44444444-4444-4444-8444-444444444444',
+          providerFileId: 'drive-orig-id',
+          name: 'notes.txt',
+          status: 'conflict',
+          conflictDataJson: { providerName: 'notes.txt' },
+        },
+      ],
+      [{ id: '44444444-4444-4444-8444-444444444444', provider: 'google_drive', status: 'connected' }],
+    ];
+
+    await expect(
+      resolveConflict('33333333-3333-4333-8333-333333333333', '11111111-1111-4111-8111-111111111111', 'save_both'),
+    ).rejects.toThrow(/already being resolved/i);
+    expect(testState.adapter.copy).not.toHaveBeenCalled();
+  });
+
+  it('should roll back conflict status and delete copied Drive file if save_both batch fails', async () => {
+    testState.batchShouldThrow = true;
+    testState.adapter.copy.mockResolvedValue({
+      providerFileId: 'drive-orphan-copy',
+      name: 'notes (provider copy).txt',
+      mimeType: 'text/plain',
+      sizeBytes: 120,
+      modifiedAt: new Date(),
+    });
+    testState.adapter.delete.mockResolvedValue(undefined);
+    testState.selectQueue = [
+      [
+        {
+          id: '33333333-3333-4333-8333-333333333333',
+          userId: '11111111-1111-4111-8111-111111111111',
+          storageAccountId: '44444444-4444-4444-8444-444444444444',
+          providerFileId: 'drive-orig-id',
+          name: 'notes.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 100,
+          status: 'conflict',
+          conflictDataJson: { providerName: 'notes.txt', providerSizeBytes: 120 },
+        },
+      ],
+      [{ id: '44444444-4444-4444-8444-444444444444', provider: 'google_drive', status: 'connected' }],
+    ];
+
+    await expect(
+      resolveConflict('33333333-3333-4333-8333-333333333333', '11111111-1111-4111-8111-111111111111', 'save_both'),
+    ).rejects.toThrow('D1 batch failed');
+    expect(testState.adapter.delete).toHaveBeenCalledWith('drive-orphan-copy');
+    expect(testState.updates.some((u) => u.status === 'conflict')).toBe(true);
   });
 
   it('should block moving a file to a folder owned by a different user or null by non-owner', async () => {
@@ -619,5 +699,140 @@ describe('Audit fixes verification', () => {
       ],
     ];
     await expect(syncStorageAccount('acc-1', 'user-1')).rejects.toThrow(/already in progress|disconnected/i);
+  });
+
+  it('should reclaim a stale syncing lock and use onConflictDoNothing for synced inserts', async () => {
+    const staleDate = new Date(Date.now() - 15 * 60 * 1000);
+    testState.adapter.listChanges.mockResolvedValue({
+      nextCursor: 'cursor-2',
+      changes: [
+        {
+          providerFileId: 'drive-new-1',
+          removed: false,
+          file: {
+            providerFileId: 'drive-new-1',
+            name: 'fresh.txt',
+            mimeType: 'text/plain',
+            sizeBytes: 50,
+            trashed: false,
+          },
+        },
+      ],
+    });
+    testState.adapter.getQuota.mockResolvedValue({
+      isKnown: true,
+      totalBytes: 1000,
+      usedBytes: 50,
+      availableBytes: 950,
+      source: 'provider',
+    });
+    testState.selectQueue = [
+      [
+        {
+          id: 'acc-1',
+          userId: 'user-1',
+          provider: 'google_drive',
+          isEnabled: true,
+          status: 'syncing',
+          syncCursor: 'cursor-1',
+          lastSyncedAt: staleDate,
+          updatedAt: staleDate,
+        },
+      ],
+      [], // recycle_retention_days setting
+      [], // existing files
+    ];
+
+    const job = await syncStorageAccount('acc-1', 'user-1');
+    expect(job.status).toBe('completed');
+    expect(testState.onConflictDoNothingCalls).toBe(1);
+  });
+
+  it('should only advance round_robin cursor after oversubscription check passes', async () => {
+    const now = new Date();
+    const accA = {
+      id: 'acc-a',
+      provider: 'google_drive',
+      displayName: 'Drive A',
+      isEnabled: true,
+      status: 'connected',
+      priority: 10,
+      quotaAvailableBytes: 1000,
+      createdAt: new Date(now.getTime() - 1000),
+    };
+    const accB = {
+      id: 'acc-b',
+      provider: 'google_drive',
+      displayName: 'Drive B',
+      isEnabled: true,
+      status: 'connected',
+      priority: 20,
+      quotaAvailableBytes: 1000,
+      createdAt: now,
+    };
+
+    testState.selectQueue = [
+      [accA, accB], // storageAccounts
+      [], // reservedBytes initial sum
+      [], // routingState (none -> picks acc-a first)
+      [{ totalReserved: 1500 }], // acc-a oversubscribed!
+      [{ totalReserved: 600 }], // acc-b fits!
+    ];
+
+    const res = await reserveDestinationAndCreateUpload({
+      userId: 'user-1',
+      folderId: null,
+      fileName: 'rr.bin',
+      mimeType: 'application/octet-stream',
+      expectedSizeBytes: 600,
+      policy: 'round_robin',
+      minFreeReserveBytes: 0,
+    });
+
+    expect(res.account.id).toBe('acc-b');
+    const cursorUpdates = testState.inserts.filter((row) => 'lastRoundRobinAccountId' in row);
+    expect(cursorUpdates).toHaveLength(1);
+    expect(cursorUpdates[0].lastRoundRobinAccountId).toBe('acc-b');
+  });
+
+  it('should detach collaborator files instead of trashing them when owner deletes a folder', async () => {
+    const app = buildApp();
+    const ownerId = '11111111-1111-4111-8111-111111111111';
+    const folderId = '22222222-2222-4222-8222-222222222222';
+
+    testState.selectQueue = [
+      [
+        {
+          userId: ownerId,
+          name: 'Owner',
+          email: 'owner@example.com',
+          role: 'user',
+          driveAccessStatus: 'approved',
+          driveAccessEmail: null,
+          driveAccessRequestedAt: null,
+          driveAccessReviewedAt: null,
+          routingPolicy: 'most_available',
+          minFreeReserveBytes: 0,
+          emailVerifiedAt: new Date(),
+        },
+      ],
+      [{ id: folderId, userId: ownerId, parentId: null, name: 'Shared', deletedAt: null }], // target folder
+      [{ id: folderId, parentId: null }], // getDescendantFolderIds
+      [], // activeInFolders (filtered to owner only -> excludes collaborator file)
+      [], // recycle_retention_days setting
+    ];
+
+    const res = await app.fetch(
+      new Request(`https://cloudex.eu.cc/api/folders/${folderId}`, {
+        method: 'DELETE',
+        headers: {
+          cookie: 'akd_session=tok',
+          origin: 'https://cloudex.eu.cc',
+        },
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(testState.updates.some((u) => 'folderId' in u && u.folderId === null)).toBe(true);
   });
 });

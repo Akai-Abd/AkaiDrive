@@ -1,10 +1,11 @@
-import { and, eq, isNotNull, lt, ne } from 'drizzle-orm';
+import { and, eq, isNotNull, lt } from 'drizzle-orm';
 import { buildApp } from './app.js';
 import { runWithEnv } from './config/env.js';
 import { getDb, runWithDb } from './db/index.js';
 import { files, folders, passwordResetTokens, sessions, storageAccounts } from './db/schema.js';
 import { createProviderAdapter } from './providers/factory.js';
 import { getRecycleRetentionDays } from './services/settings.js';
+import { recoverStaleSyncs } from './services/sync.js';
 import { cleanupExpiredUploads, reconcileStaleUploads, refundAccountQuotas } from './services/uploads.js';
 import type { WorkerBindings } from './types/hono.js';
 
@@ -26,25 +27,10 @@ async function purgeExpiredRecycleBin(): Promise<void> {
       .where(eq(storageAccounts.id, file.storageAccountId))
       .limit(1);
     let remoteDeleted = true;
-    let sharedElsewhere = false;
     if (account && account.status !== 'disconnected') {
       try {
-        const otherRefs = await db
-          .select({ id: files.id })
-          .from(files)
-          .where(
-            and(
-              eq(files.storageAccountId, file.storageAccountId),
-              eq(files.providerFileId, file.providerFileId),
-              ne(files.id, file.id),
-            ),
-          )
-          .limit(1);
-        sharedElsewhere = otherRefs.length > 0;
-        if (!sharedElsewhere) {
-          const adapter = await createProviderAdapter(account);
-          await adapter.delete(file.providerFileId);
-        }
+        const adapter = await createProviderAdapter(account);
+        await adapter.delete(file.providerFileId);
       } catch (err) {
         remoteDeleted = false;
         console.error(
@@ -55,9 +41,7 @@ async function purgeExpiredRecycleBin(): Promise<void> {
     }
     if (remoteDeleted) {
       await db.delete(files).where(eq(files.id, file.id));
-      if (!sharedElsewhere) {
-        await refundAccountQuotas(db, [file]);
-      }
+      await refundAccountQuotas(db, [file]);
     }
   }
 
@@ -111,6 +95,7 @@ export default {
       runWithDb(env.DB, async () => {
         await reconcileStaleUploads();
         await cleanupExpiredUploads();
+        await recoverStaleSyncs();
         await purgeExpiredRecycleBin();
       }),
     );

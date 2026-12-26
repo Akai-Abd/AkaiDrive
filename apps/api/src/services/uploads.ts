@@ -391,35 +391,34 @@ export async function processUploadChunk(input: {
     throw new UploadChunkError(413, 'FILE_TOO_LARGE', 'File exceeds configured MAX_UPLOAD_SIZE');
   }
 
-  let upload = existing;
-  if (existing.status === 'queued') {
-    const [claimed] = await db
-      .update(uploads)
-      .set({ status: 'uploading', updatedAt: new Date() })
-      .where(
-        and(
-          eq(uploads.id, input.uploadId),
-          eq(uploads.userId, input.userId),
-          eq(uploads.status, 'queued'),
-        ),
-      )
-      .returning();
-    if (!claimed) {
-      throw new UploadChunkError(409, 'UPLOAD_CONFLICT', 'Upload state changed concurrently');
-    }
-    upload = claimed;
-  }
-
-  const providerUploadId = upload.providerUploadId ?? existing.providerUploadId;
   const [account] = await db
     .select()
     .from(storageAccounts)
-    .where(eq(storageAccounts.id, upload.storageAccountId))
+    .where(eq(storageAccounts.id, existing.storageAccountId))
     .limit(1);
 
   if (!account) {
     throw new UploadChunkError(404, 'NOT_FOUND', 'Storage account not found');
   }
+
+  // Atomically claim the chunk slot for both queued and uploading sessions so overlapping retries cannot race on Google Drive.
+  const [upload] = await db
+    .update(uploads)
+    .set({ status: 'processing', updatedAt: new Date() })
+    .where(
+      and(
+        eq(uploads.id, input.uploadId),
+        eq(uploads.userId, input.userId),
+        eq(uploads.uploadedBytes, input.startByte),
+        inArray(uploads.status, ['queued', 'uploading']),
+      ),
+    )
+    .returning();
+  if (!upload) {
+    throw new UploadChunkError(409, 'UPLOAD_CONFLICT', 'Another chunk upload is already in progress');
+  }
+
+  const providerUploadId = upload.providerUploadId ?? existing.providerUploadId;
 
   const adapter = await createProviderAdapter(account);
   const parts = Array.isArray(upload.partsJson) ? [...upload.partsJson] : [];
@@ -465,6 +464,7 @@ export async function processUploadChunk(input: {
     const [updated] = await db
       .update(uploads)
       .set({
+        status: 'uploading',
         uploadedBytes: nextUploaded,
         partsJson: parts,
         expiresAt: new Date(now.getTime() + ACTIVE_UPLOAD_TTL_MS),
@@ -473,7 +473,7 @@ export async function processUploadChunk(input: {
       .where(eq(uploads.id, upload.id))
       .returning();
 
-    return { upload: updated ?? { ...upload, uploadedBytes: nextUploaded }, completed: false as const };
+    return { upload: updated ?? { ...upload, status: 'uploading', uploadedBytes: nextUploaded }, completed: false as const };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Chunk upload failed';
     const isPermanentProviderClientError =
@@ -483,6 +483,7 @@ export async function processUploadChunk(input: {
       await db
         .update(uploads)
         .set({
+          status: 'uploading',
           errorCode: 'PROVIDER_UNAVAILABLE',
           errorMessage: message,
           updatedAt: new Date(),
@@ -597,51 +598,79 @@ export async function finalizeUploadRecord(
     .limit(1);
 
   const ext = getFileExtension(upload.fileName);
-  const fileRow =
-    existingByProvider ??
-    (
-      await db
-        .insert(files)
-        .values({
-          userId: upload.userId,
-          folderId: upload.folderId,
-          storageAccountId: upload.storageAccountId,
-          providerFileId: meta.providerFileId,
-          name: upload.fileName,
-          mimeType: upload.mimeType,
-          extension: ext,
-          sizeBytes: meta.sizeBytes || actualSize,
-          checksum: meta.checksum ?? null,
-          providerEtag: meta.eTag ?? null,
-          providerModifiedAt: meta.modifiedAt ?? new Date(),
-          status: 'active',
-        })
-        .returning()
-    )[0];
+  let insertedNew = false;
+  let fileRow = existingByProvider;
+  if (!fileRow) {
+    const inserted = await db
+      .insert(files)
+      .values({
+        userId: upload.userId,
+        folderId: upload.folderId,
+        storageAccountId: upload.storageAccountId,
+        providerFileId: meta.providerFileId,
+        name: upload.fileName,
+        mimeType: upload.mimeType,
+        extension: ext,
+        sizeBytes: meta.sizeBytes || actualSize,
+        checksum: meta.checksum ?? null,
+        providerEtag: meta.eTag ?? null,
+        providerModifiedAt: meta.modifiedAt ?? new Date(),
+        status: 'active',
+      })
+      .onConflictDoNothing()
+      .returning();
+
+    if (inserted[0]) {
+      fileRow = inserted[0];
+      insertedNew = true;
+    } else {
+      const [refetched] = await db
+        .select()
+        .from(files)
+        .where(
+          and(
+            eq(files.storageAccountId, upload.storageAccountId),
+            eq(files.providerFileId, meta.providerFileId),
+          ),
+        )
+        .limit(1);
+      if (!refetched) {
+        throw new Error('Failed to finalize uploaded file record');
+      }
+      fileRow = refetched;
+    }
+  }
 
   const now = new Date();
-  await db.batch([
-    db
-      .update(uploads)
-      .set({
-        status: 'completed',
-        uploadedBytes: fileRow.sizeBytes,
-        reservedBytes: 0,
-        fileId: fileRow.id,
-        errorCode: null,
-        errorMessage: null,
-        updatedAt: now,
-      })
-      .where(and(eq(uploads.id, upload.id), isNull(uploads.fileId))),
-    db
-      .update(storageAccounts)
-      .set({
-        quotaUsedBytes: sql`coalesce(${storageAccounts.quotaUsedBytes}, 0) + ${fileRow.sizeBytes}`,
-        quotaAvailableBytes: sql`CASE WHEN ${storageAccounts.quotaAvailableBytes} IS NOT NULL THEN max(0, ${storageAccounts.quotaAvailableBytes} - ${fileRow.sizeBytes}) ELSE NULL END`,
-        updatedAt: now,
-      })
-      .where(eq(storageAccounts.id, upload.storageAccountId)),
-  ]);
+  const uploadCompleteUpdate = db
+    .update(uploads)
+    .set({
+      status: 'completed',
+      uploadedBytes: fileRow.sizeBytes,
+      reservedBytes: 0,
+      fileId: fileRow.id,
+      errorCode: null,
+      errorMessage: null,
+      updatedAt: now,
+    })
+    .where(and(eq(uploads.id, upload.id), isNull(uploads.fileId)));
+
+  if (insertedNew) {
+    // Only adjust cached quota when the preceding uploads UPDATE actually transitioned fileId from NULL.
+    await db.batch([
+      uploadCompleteUpdate,
+      db
+        .update(storageAccounts)
+        .set({
+          quotaUsedBytes: sql`coalesce(${storageAccounts.quotaUsedBytes}, 0) + ${fileRow.sizeBytes}`,
+          quotaAvailableBytes: sql`CASE WHEN ${storageAccounts.quotaAvailableBytes} IS NOT NULL THEN max(0, ${storageAccounts.quotaAvailableBytes} - ${fileRow.sizeBytes}) ELSE NULL END`,
+          updatedAt: now,
+        })
+        .where(sql`${storageAccounts.id} = ${upload.storageAccountId} AND changes() > 0`),
+    ]);
+  } else {
+    await uploadCompleteUpdate;
+  }
 
   return fileRow;
 }
@@ -703,18 +732,22 @@ export async function reconcileStaleUploads(staleBeforeMs = 2 * 60 * 1000): Prom
       .where(eq(storageAccounts.id, up.storageAccountId))
       .limit(1);
 
-    if (!account) {
-      await db
-        .update(uploads)
-        .set({
-          status: 'failed',
-          reservedBytes: 0,
-          errorCode: 'PROVIDER_UNAVAILABLE',
-          errorMessage: 'Storage account missing during reconciliation',
-          updatedAt: now,
-        })
-        .where(eq(uploads.id, up.id));
-      reconciled += 1;
+    if (!account || account.status === 'disconnected') {
+      if (!account || up.expiresAt < now) {
+        await db
+          .update(uploads)
+          .set({
+            status: 'failed',
+            reservedBytes: 0,
+            errorCode: 'PROVIDER_UNAVAILABLE',
+            errorMessage: !account
+              ? 'Storage account missing during reconciliation'
+              : 'Storage account disconnected during upload',
+            updatedAt: now,
+          })
+          .where(eq(uploads.id, up.id));
+        reconciled += 1;
+      }
       continue;
     }
 

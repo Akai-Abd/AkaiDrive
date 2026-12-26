@@ -1660,7 +1660,7 @@ AkaiDrive runs serverless on Cloudflare (`https://cloudex.eu.cc`) via `apps/web/
 
 - **Edge Compute & SPA**: Single Cloudflare Worker (`akaidrive`) with Workers Static Assets (`notFoundHandling: 'single-page-application'`, `runWorkerFirst: ['/api/*']`, `nodejs_compat`).
 - **Database**: Cloudflare D1 SQLite database (`akaidrive`), migrated via Drizzle SQL (`apps/api/drizzle`).
-- **Scheduled Cleanup**: Cloudflare Cron Trigger (`*/15 * * * *`) invoking `reconcileStaleUploads`, `cleanupExpiredUploads`, and `purgeExpiredRecycleBin`.
+- **Scheduled Cleanup**: Cloudflare Cron Trigger (`*/15 * * * *`) invoking `reconcileStaleUploads`, `cleanupExpiredUploads`, `recoverStaleSyncs`, and `purgeExpiredRecycleBin`.
 - **Rate Limiting**: Cloudflare Cache API (`429 RATE_LIMITED`) on authentication, email, and public share unlock routes.
 - **Transactional Email**: HTTPS webhook (`MAIL_WEBHOOK_URL` / `MAIL_WEBHOOK_SECRET`) calling a deployed Google Apps Script mailer (`100` emails/day via Gmail `MailApp`).
 
@@ -1730,7 +1730,7 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 | Email Delivery     | HTTPS Webhook -> Google Apps Script (`MailApp`)          |
 | Streaming Uploads  | Client `16 MiB` sequential chunks (`PUT /api/uploads/:id/chunk`) |
 | Rate Limiting      | Cloudflare Cache API per-IP sliding/fixed windows        |
-| Testing            | Vitest 2 (9 test suites / 49 unit & integration tests)   |
+| Testing            | Vitest 2 (9 test suites / 60 unit & integration tests)   |
 | Legal & Branding   | Public `/privacy`, `/terms`, `/logo.png`, Verified GCP Brand |
 
 ---

@@ -17,6 +17,7 @@ const mockDbState = vi.hoisted(() => ({
   } as Record<string, unknown> | null,
   selectQueue: [] as Array<unknown[]>,
   shareRow: null as Record<string, unknown> | null,
+  deleteCalls: 0,
   deletedUsers: [{ id: '22222222-2222-4222-8222-222222222222', email: 'victim@example.com' }] as Array<
     Record<string, unknown>
   >,
@@ -83,10 +84,13 @@ vi.mock('../db/index.js', () => {
       })),
     })),
     delete: vi.fn(() => ({
-      where: vi.fn(() => ({
-        returning: vi.fn(async () => mockDbState.deletedUsers),
-        then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
-      })),
+      where: vi.fn(() => {
+        mockDbState.deleteCalls += 1;
+        return {
+          returning: vi.fn(async () => mockDbState.deletedUsers),
+          then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+        };
+      }),
     })),
     batch: vi.fn(async (queries: Promise<unknown>[]) => Promise.all(queries)),
   };
@@ -708,6 +712,93 @@ describe('Validation, Drive retry, and Sharing integration', () => {
 
     expect(res.statusCode).toBe(302);
     expect(res.headers.location).toContain('error=');
+    expect(res.cookies.some((c) => c.name === 'akd_session')).toBe(false);
+  });
+
+  it('should revoke other sessions when changing password', async () => {
+    const pwHash = await hashPassword('old-password-123');
+    mockDbState.deleteCalls = 0;
+    mockDbState.selectQueue = [
+      [mockDbState.sessionRow!], // requireSession
+      [
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          email: 'tester@example.com',
+          passwordHash: pwHash,
+        },
+      ], // user lookup
+    ];
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'POST',
+      url: '/api/auth/change-password',
+      headers: {
+        origin: 'http://localhost:5173',
+        'content-type': 'application/json',
+      },
+      cookies: { akd_session: 'current-session-token' },
+      payload: {
+        currentPassword: 'old-password-123',
+        newPassword: 'new-password-456',
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mockDbState.deleteCalls).toBe(1);
+  });
+
+  it('should reject Google OAuth login when email_verified claim is missing', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'gid';
+    process.env.GOOGLE_CLIENT_SECRET = 'gsec';
+    resetEnvCacheForTest();
+    mockDbState.sessionRow = null;
+    mockDbState.selectQueue = [
+      [],
+      [],
+      [],
+      [], // googleSubjectId lookup misses
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'gsub-missing-verified',
+            email: 'unverified@gmail.com',
+            name: 'NoFlag',
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const state = await encryptSecret(
+      JSON.stringify({
+        nonce: 'nonce-missing-ev',
+        mode: 'login',
+        includeDriveScope: false,
+        userId: null,
+        exp: Date.now() + 60_000,
+      }),
+      process.env.ENCRYPTION_KEY!,
+    );
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`,
+      cookies: { akd_oauth_state: 'nonce-missing-ev' },
+    });
+
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toContain('error=unverified_google_email');
     expect(res.cookies.some((c) => c.name === 'akd_session')).toBe(false);
   });
 });
