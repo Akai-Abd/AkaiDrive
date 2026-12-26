@@ -93,7 +93,7 @@ sequenceDiagram
 - **Backend & Edge Runtime (`apps/api`)**: Hono 4, Zod validation, WebCrypto (`PBKDF2`, `AES-256-GCM`, `HMAC-SHA256`, `SHA-256`), Cloudflare Workers + Workers Static Assets + Cron Triggers (`*/15 * * * *`).
 - **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`18` tables: `users`, `sessions`, `password_reset_tokens`, `settings`, `storage_accounts`, `routing_state`, `folders`, `files`, `uploads`, `api_keys`, `shares`, `permissions`, `activities`, `sync_jobs`, `migration_jobs`, `routing_rules`, `webhooks`, `webhook_deliveries`).
 - **Shared Contract (`packages/shared`)**: Shared TypeScript domain types (`ApiKeyScope`, `ShareMode`, `MigrationJobStatus`, `WebhookEventType`, etc.), preview MIME resolvers, and helpers.
-- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`18` test suites / `168` unit & integration tests).
+- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`19` test suites / `185` unit & integration tests).
 
 ---
 
@@ -164,7 +164,7 @@ npm run dev
 | `/api/auth/*` | Register, login, logout, session `/me`, `/public-config`, Google OAuth `/google/start` (accepts validated `login_hint` for `connect_drive`) & `/callback` (requires a stored or newly issued `refresh_token`), email verify, password reset, user preferences |
 | `/api/dashboard` & `/api/activities` | Pool overview, per-account utilization, recent files, activity feed & clearing |
 | `/api/storage-accounts/*` | Request Drive access, list/update (incl. `lowSpaceAlertPct`)/disconnect accounts, test connection, refresh quota, Drive sync & job history, `POST /:id/evacuate` |
-| `/api/uploads/*` | `init` (with failover support), chunked `PUT /:id/chunk` (`16 MiB` slices), `cancel`, `retry` |
+| `/api/uploads/*` | List recent uploads, `init` (with failover support), chunked `PUT /:id/chunk` (`16 MiB` slices), `cancel` |
 | `/api/files/*` & `/api/folders/*` | Paginated search/filtering, Range downloads/previews, bulk actions, trash/restore, conflict resolution, `GET /api/files/duplicates`, `POST /api/files/check-duplicate`, `POST /api/folders/ensure-path`, `GET /api/folders/:id/download`, `POST /api/files/download-zip` |
 | `/api/migrations/*` | Queue, list, chunk-step (`POST /:id/step`), and cancel cross-account streaming file migrations |
 | `/api/routing-rules/*` | List, create, update, and delete conditional upload routing rules (folder/MIME/extension/size) |
@@ -179,7 +179,7 @@ npm run dev
 
 ```bash
 npm run typecheck   # TypeScript checks across @akaidrive/shared, @akaidrive/api, @akaidrive/web
-npm test            # Vitest suite (18 files, 168 tests)
+npm test            # Vitest suite (19 files, 185 tests)
 npm run build       # @akaidrive/shared + Worker bundle + route-split SPA assets
 ```
 

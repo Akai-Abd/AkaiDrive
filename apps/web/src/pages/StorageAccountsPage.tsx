@@ -106,7 +106,35 @@ export function StorageAccountsPage() {
   const [loading, setLoading] = useState(true);
   const [requestEmail, setRequestEmail] = useState(user?.driveAccessEmail || user?.email || '');
   const [requestBusy, setRequestBusy] = useState(false);
-  const [error, setError] = useState(searchParams.get('error') || '');
+  const [error, setError] = useState(() => {
+    const raw = searchParams.get('error');
+    if (!raw) return '';
+    const allowed = new Set([
+      'Admin approval is required before connecting Google Drive accounts. Submit an access request below.',
+      'Admin approval is required before connecting Google Drive accounts.',
+      'Google OAuth credentials are not configured',
+      'Google authentication failed. Please try again.',
+      'Google Drive permission was not granted. Please check the Google Drive access box and try again.',
+      'Google did not return a refresh token. Revoke AkaiDrive access at myaccount.google.com/permissions and reconnect.',
+    ]);
+    return allowed.has(raw) ? raw : 'Google Drive action failed. Please try again.';
+  });
+
+  useEffect(() => {
+    return () => {
+      evacuateAbortRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (evacuatePhase !== 'running') return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [evacuatePhase]);
 
   const canConnectDrive = user?.role === 'admin' || user?.driveAccessStatus === 'approved';
   const connectedAccounts = useMemo(

@@ -42,10 +42,8 @@ export function buildFileStreamResponse(
       ? result.contentType!
       : resolvedMime;
   const candidateBase = normalizeMime(candidateMime);
-  const contentType =
-    !forceDownload && (isUnsafeInlineMime(candidateBase) || isUnsafeInlineMime(resolvedMime))
-      ? 'text/plain; charset=utf-8'
-      : candidateMime;
+  const isUnsafe = isUnsafeInlineMime(candidateBase) || isUnsafeInlineMime(resolvedMime);
+  const contentType = isUnsafe ? 'text/plain; charset=utf-8' : candidateMime;
 
   const headers = new Headers();
   headers.set('Content-Type', contentType);
@@ -54,7 +52,7 @@ export function buildFileStreamResponse(
     `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
   );
   headers.set('X-Content-Type-Options', 'nosniff');
-  if (!forceDownload && candidateBase !== 'application/pdf') {
+  if (isUnsafe || (!forceDownload && candidateBase !== 'application/pdf')) {
     headers.set('Content-Security-Policy', 'sandbox');
   }
   headers.set('Accept-Ranges', 'bytes');

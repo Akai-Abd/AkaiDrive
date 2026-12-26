@@ -25,6 +25,24 @@ export interface GoogleDriveCredentials {
   expiresAt: number; // epoch ms
 }
 
+const inFlightTokenRefreshes = new Map<string, Promise<string>>();
+
+function assertAllowedUploadUrl(rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid Google Drive upload session URL');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    (host !== 'googleapis.com' && !host.endsWith('.googleapis.com'))
+  ) {
+    throw new Error('Blocked untrusted Google Drive upload session host');
+  }
+}
+
 export class GoogleDriveAdapter implements StorageProvider {
   readonly capabilities: ProviderCapabilities = {
     resumableUploads: true,
@@ -49,50 +67,109 @@ export class GoogleDriveAdapter implements StorageProvider {
       return this.creds.accessToken;
     }
 
-    const db = getDb();
-    const oauth = await getGoogleOAuthConfig(db);
-    if (!oauth.clientId || !oauth.clientSecret) {
-      throw new Error('Google OAuth client credentials are not configured');
+    const existing = inFlightTokenRefreshes.get(this.accountId);
+    if (existing) {
+      return existing;
     }
 
+    const refreshPromise = (async () => {
+      const db = getDb();
+      const oauth = await getGoogleOAuthConfig(db);
+      if (!oauth.clientId || !oauth.clientSecret) {
+        throw new Error('Google OAuth client credentials are not configured');
+      }
+
+      try {
+        const refreshed = await refreshGoogleAccessToken(oauth, this.creds.refreshToken);
+        this.creds = {
+          accessToken: refreshed.access_token,
+          refreshToken: refreshed.refresh_token || this.creds.refreshToken,
+          expiresAt: Date.now() + refreshed.expires_in * 1000,
+        };
+
+        const encrypted = await encryptSecret(JSON.stringify(this.creds), getEnv().ENCRYPTION_KEY);
+        await db
+          .update(storageAccounts)
+          .set({
+            credentialsEncrypted: encrypted,
+            status: 'connected',
+            lastError: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(storageAccounts.id, this.accountId));
+
+        return this.creds.accessToken;
+      } catch (err) {
+        await db
+          .update(storageAccounts)
+          .set({
+            status: isAuthExpiredError(err) ? 'auth_expired' : 'error',
+            lastError: err instanceof Error ? err.message : 'Token refresh failed',
+            updatedAt: new Date(),
+          })
+          .where(eq(storageAccounts.id, this.accountId));
+        throw err;
+      }
+    })();
+
+    inFlightTokenRefreshes.set(this.accountId, refreshPromise);
     try {
-      const refreshed = await refreshGoogleAccessToken(oauth, this.creds.refreshToken);
-      this.creds = {
-        accessToken: refreshed.access_token,
-        refreshToken: refreshed.refresh_token || this.creds.refreshToken,
-        expiresAt: Date.now() + refreshed.expires_in * 1000,
-      };
-
-      const encrypted = await encryptSecret(JSON.stringify(this.creds), getEnv().ENCRYPTION_KEY);
-      await db
-        .update(storageAccounts)
-        .set({
-          credentialsEncrypted: encrypted,
-          status: 'connected',
-          lastError: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(storageAccounts.id, this.accountId));
-
-      return this.creds.accessToken;
-    } catch (err) {
-      await db
-        .update(storageAccounts)
-        .set({
-          status: isAuthExpiredError(err) ? 'auth_expired' : 'error',
-          lastError: err instanceof Error ? err.message : 'Token refresh failed',
-          updatedAt: new Date(),
-        })
-        .where(eq(storageAccounts.id, this.accountId));
-      throw err;
+      return await refreshPromise;
+    } finally {
+      inFlightTokenRefreshes.delete(this.accountId);
     }
   }
 
-  private async driveFetch(url: string, init: RequestInit = {}): Promise<Response> {
-    const token = await this.getValidAccessToken();
-    const headers = new Headers(init.headers);
-    headers.set('Authorization', `Bearer ${token}`);
-    return fetch(url, { ...init, headers });
+  private async driveFetch(
+    url: string,
+    init: RequestInit = {},
+    options: { timeoutMs?: number | null } = {},
+  ): Promise<Response> {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const isIdempotent = method === 'GET' || method === 'HEAD' || method === 'DELETE';
+    const maxAttempts = isIdempotent ? 3 : 1;
+    const timeoutMs = options.timeoutMs === undefined ? 30_000 : options.timeoutMs;
+    let refreshedOn401 = false;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const token = await this.getValidAccessToken();
+      const headers = new Headers(init.headers);
+      headers.set('Authorization', `Bearer ${token}`);
+      let signal = init.signal;
+      if (timeoutMs !== null) {
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
+        signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+      }
+      const res = await fetch(url, { ...init, headers, signal });
+
+      if (res.status === 401 && !refreshedOn401 && !init.signal?.aborted) {
+        refreshedOn401 = true;
+        this.creds.expiresAt = 0;
+        // Retry once after forcing a token refresh; replayable only for idempotent calls without streams.
+        if (isIdempotent || !(init.body instanceof ReadableStream)) {
+          attempt -= 1;
+          continue;
+        }
+      }
+
+      if (
+        isIdempotent &&
+        (res.status === 429 || res.status >= 500) &&
+        attempt < maxAttempts - 1 &&
+        !init.signal?.aborted
+      ) {
+        const retryAfter = Number.parseInt(res.headers.get('retry-after') ?? '', 10);
+        const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(2000, retryAfter * 1000)
+          : 300 * 2 ** attempt;
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+
+      return res;
+    }
+
+    throw new Error('Google Drive request failed after retries');
   }
 
   private async readDriveError(res: Response): Promise<string> {
@@ -264,6 +341,7 @@ export class GoogleDriveAdapter implements StorageProvider {
       headers['Content-Range'] = `bytes ${input.startByte}-${endByte}/${resolvedTotal}`;
     }
 
+    assertAllowedUploadUrl(input.providerUploadId);
     const isReplayable = input.chunk instanceof Uint8Array;
     const maxAttempts = isReplayable ? 3 : 1;
     let lastErr: unknown;
@@ -306,7 +384,7 @@ export class GoogleDriveAdapter implements StorageProvider {
           };
         }
 
-        const text = await res.text();
+        const text = (await res.text().catch(() => '')).slice(0, 300);
         if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts - 1) {
           await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
           continue;
@@ -334,7 +412,8 @@ export class GoogleDriveAdapter implements StorageProvider {
 
   async abortUpload(providerUploadId: string): Promise<void> {
     try {
-      await fetch(providerUploadId, { method: 'DELETE' });
+      assertAllowedUploadUrl(providerUploadId);
+      await fetch(providerUploadId, { method: 'DELETE', signal: AbortSignal.timeout(10_000) });
     } catch {
       // Best-effort cleanup
     }
@@ -351,6 +430,7 @@ export class GoogleDriveAdapter implements StorageProvider {
     const res = await this.driveFetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(providerFileId)}?alt=media`,
       { headers, signal },
+      { timeoutMs: null },
     );
 
     if (!res.ok || !res.body) {

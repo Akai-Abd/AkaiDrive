@@ -4,6 +4,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import { getDb } from '../db/index.js';
 import { files, migrationJobs } from '../db/schema.js';
+import { rateLimit } from '../lib/rate-limit.js';
 import { isValidUuid } from '../lib/validation.js';
 import { requireSession } from '../middleware/auth.js';
 import {
@@ -28,7 +29,10 @@ export function registerMigrationRoutes(app: AppHono): void {
   app.use('/api/migrations', requireSession);
   app.use('/api/migrations/*', requireSession);
 
-  app.post('/api/migrations', async (c) => {
+  app.post(
+    '/api/migrations',
+    rateLimit({ bucket: 'migrations-create', maxRequests: 30, windowSeconds: 300 }),
+    async (c) => {
     const schema = z.object({
       fileIds: z.array(z.string().uuid()).min(1).max(200),
       destinationAccountId: z.string().uuid().nullable().optional(),

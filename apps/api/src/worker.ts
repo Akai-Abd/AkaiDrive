@@ -41,8 +41,13 @@ export async function purgeExpiredRecycleBin(): Promise<void> {
       }
     }
     if (remoteDeleted) {
-      await db.delete(files).where(eq(files.id, file.id));
-      await refundAccountQuotas(db, [file]);
+      const deletedRows = await db
+        .delete(files)
+        .where(eq(files.id, file.id))
+        .returning({ id: files.id });
+      if (deletedRows.length > 0) {
+        await refundAccountQuotas(db, [file]);
+      }
     }
   }
 
@@ -108,9 +113,30 @@ export default {
       toRawEnvRecord(env),
       () =>
         runWithDb(env.DB, async () => {
-          await reconcileStaleUploads();
-          await cleanupExpiredUploads();
-          await recoverStaleSyncs();
+          try {
+            await reconcileStaleUploads();
+          } catch (err) {
+            console.error(
+              'Cron stale upload reconciliation failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          try {
+            await cleanupExpiredUploads();
+          } catch (err) {
+            console.error(
+              'Cron expired upload cleanup failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          try {
+            await recoverStaleSyncs();
+          } catch (err) {
+            console.error(
+              'Cron stale sync recovery failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
           try {
             await refreshStaleAccountQuotas();
           } catch (err) {
@@ -127,7 +153,14 @@ export default {
               err instanceof Error ? err.message : String(err),
             );
           }
-          await purgeExpiredRecycleBin();
+          try {
+            await purgeExpiredRecycleBin();
+          } catch (err) {
+            console.error(
+              'Cron recycle bin purge failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
         }),
       (promise) => ctx.waitUntil(promise),
     );

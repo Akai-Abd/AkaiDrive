@@ -1,7 +1,7 @@
 import type { ProviderStatus, RoutingPolicy } from '@akaidrive/shared';
 import { and, asc, eq, gt, inArray, lt, lte, or, sql } from 'drizzle-orm';
 import { getDb, type Database } from '../db/index.js';
-import { routingRules, routingState, storageAccounts, uploads } from '../db/schema.js';
+import { migrationJobs, routingRules, routingState, storageAccounts, uploads } from '../db/schema.js';
 import { evaluateRoutingRulesPure, loadAncestorFolderIds } from './routing-rules.js';
 
 export interface RoutingCandidate {
@@ -53,7 +53,7 @@ export function isCandidateEligible(
     return false;
   }
   const effective = computeEffectiveAvailable(candidate, minFreeReserveBytes);
-  // shortcut: excludes null/unknown quota; add quotaUpdatedAt TTL once periodic quota refresh exists
+  // Accounts with unknown/null quota are excluded from auto-routing until quota is refreshed.
   if (effective === null || effective < fileSizeBytes) {
     return false;
   }
@@ -219,7 +219,8 @@ export async function reserveDestinationAndCreateUpload(
   const accountIds = lockedAccounts.map((a) => a.id);
 
   const reservedMap = new Map<string, number>();
-  if (accountIds.length > 0) {
+  for (let i = 0; i < accountIds.length; i += 50) {
+    const idChunk = accountIds.slice(i, i + 50);
     const reservedRows = await db
       .select({
         storageAccountId: uploads.storageAccountId,
@@ -228,7 +229,7 @@ export async function reserveDestinationAndCreateUpload(
       .from(uploads)
       .where(
         and(
-          inArray(uploads.storageAccountId, accountIds),
+          inArray(uploads.storageAccountId, idChunk),
           inArray(uploads.status, ['queued', 'preparing', 'uploading', 'processing']),
           gt(uploads.expiresAt, now),
         ),
@@ -236,7 +237,28 @@ export async function reserveDestinationAndCreateUpload(
       .groupBy(uploads.storageAccountId);
 
     for (const row of reservedRows) {
-      reservedMap.set(row.storageAccountId, Number(row.totalReserved));
+      reservedMap.set(row.storageAccountId, (reservedMap.get(row.storageAccountId) ?? 0) + Number(row.totalReserved));
+    }
+
+    const migrationRows = await db
+      .select({
+        destinationAccountId: migrationJobs.destinationAccountId,
+        totalReserved: sql<number>`coalesce(sum(max(0, ${migrationJobs.totalBytes} - ${migrationJobs.bytesCopied})), 0)`,
+      })
+      .from(migrationJobs)
+      .where(
+        and(
+          inArray(migrationJobs.destinationAccountId, idChunk),
+          inArray(migrationJobs.status, ['queued', 'copying', 'verifying']),
+        ),
+      )
+      .groupBy(migrationJobs.destinationAccountId);
+
+    for (const row of migrationRows) {
+      reservedMap.set(
+        row.destinationAccountId,
+        (reservedMap.get(row.destinationAccountId) ?? 0) + Number(row.totalReserved ?? 0),
+      );
     }
   }
 

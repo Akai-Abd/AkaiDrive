@@ -22,3 +22,37 @@ export function splitFileName(fileName: string): { stem: string; extWithDot: str
   if (idx <= 0) return { stem: fileName, extWithDot: '' };
   return { stem: fileName.slice(0, idx), extWithDot: fileName.slice(idx) };
 }
+
+export async function readBodyBounded(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of chunks) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}

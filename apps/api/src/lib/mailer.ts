@@ -13,7 +13,21 @@ export async function sendMail(to: string, subject: string, text: string): Promi
   const env = getEnv();
 
   if (env.MAIL_WEBHOOK_URL) {
-    const res = await fetch(env.MAIL_WEBHOOK_URL, {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(env.MAIL_WEBHOOK_URL);
+    } catch {
+      throw new Error('Mail webhook URL is invalid');
+    }
+    if (
+      parsedUrl.protocol !== 'https:' &&
+      !(env.NODE_ENV !== 'production' && parsedUrl.protocol === 'http:')
+    ) {
+      throw new Error('Mail webhook URL must use HTTPS');
+    }
+
+    const timeoutSignal = AbortSignal.timeout(10_000);
+    let res = await fetch(parsedUrl.toString(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -23,8 +37,33 @@ export async function sendMail(to: string, subject: string, text: string): Promi
         subject,
         text,
       }),
-      redirect: 'follow',
+      redirect: 'manual',
+      signal: timeoutSignal,
     });
+    // Google Apps Script /exec responds with 302 -> script.googleusercontent.com; follow via GET without forwarding the secret/body.
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error(`Mail webhook redirect missing Location (${res.status})`);
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, parsedUrl);
+      } catch {
+        throw new Error(`Mail webhook returned invalid redirect URL (${res.status})`);
+      }
+      if (
+        nextUrl.protocol !== 'https:' ||
+        (nextUrl.hostname !== parsedUrl.hostname && nextUrl.hostname !== 'script.googleusercontent.com')
+      ) {
+        throw new Error(`Mail webhook redirected to untrusted host (${res.status})`);
+      }
+      res = await fetch(nextUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: timeoutSignal,
+      });
+    }
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
       throw new Error(`Mail webhook error (${res.status}): ${detail}`);

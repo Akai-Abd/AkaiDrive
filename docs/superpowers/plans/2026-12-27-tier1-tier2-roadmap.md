@@ -14,7 +14,7 @@
 
 ## Out of Scope
 
-- **Feature #8 — S3-Compatible Provider Adapter (R2 / Backblaze B2 / MinIO):** Explicitly skipped per user instruction. Keep `ProviderType = 'google_drive'`.
+- **Feature #8 — S3-Compatible Provider Adapter (R2 / Backblaze B2 / MinIO):** Explicitly removed from the roadmap per user instruction. Keep `ProviderType = 'google_drive'`.
 - **Virtual ref-counted blob deduplication:** Keep dedupe as safe deletion of redundant physical file rows (preserving the `files_storage_provider_id_idx` unique index).
 - **Compressed ZIP archives (DEFLATE):** Use ZIP STORE mode (method `0`) only so Workers CPU stays near zero.
 - **New npm dependencies:** Zero additions to `package.json` across all three workspaces.

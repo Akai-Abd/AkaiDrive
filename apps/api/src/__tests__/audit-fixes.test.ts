@@ -201,6 +201,7 @@ describe('Audit fixes verification', () => {
     testState.selectQueue = [
       [accA, accB], // storageAccounts
       [], // reservedBytes initial sum
+      [], // migrationJobs reservedBytes
       [], // routingState
       [], // routingRules
       [{ totalReserved: 1600 }], // post-insert check on acc-a -> oversubscribed!
@@ -324,6 +325,7 @@ describe('Audit fixes verification', () => {
       ], // requireApiKey
       [acc], // routing storageAccounts
       [], // routing reservedBytes
+      [], // migrationJobs reservedBytes
       [], // routingState
       [], // routingRules
       [{ totalReserved: 5 }], // routing post-insert check
@@ -776,6 +778,7 @@ describe('Audit fixes verification', () => {
     testState.selectQueue = [
       [accA, accB], // storageAccounts
       [], // reservedBytes initial sum
+      [], // migrationJobs reservedBytes
       [], // routingState (none -> picks acc-a first)
       [], // routingRules
       [{ totalReserved: 1500 }], // acc-a oversubscribed!

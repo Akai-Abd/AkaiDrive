@@ -1,16 +1,17 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, or } from 'drizzle-orm';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
-import { getEnv } from '../config/env.js';
+import { getEnv, scheduleBackground } from '../config/env.js';
 import { getDb } from '../db/index.js';
-import { files, storageAccounts, syncJobs, users } from '../db/schema.js';
+import { files, migrationJobs, storageAccounts, syncJobs, uploads, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
-import { encryptSecret } from '../lib/crypto.js';
+import { decryptSecret, encryptSecret } from '../lib/crypto.js';
 import { notifyAdmins } from '../lib/mailer.js';
+import { rateLimit } from '../lib/rate-limit.js';
 import { isValidUuid } from '../lib/validation.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
-import { isAuthExpiredError } from '../services/google-oauth.js';
+import { isAuthExpiredError, revokeGoogleToken } from '../services/google-oauth.js';
 import {
   enqueueAccountEvacuation,
   MigrationError,
@@ -22,7 +23,10 @@ import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
 export function registerStorageRoutes(app: AppHono): void {
   app.use('/api/storage-accounts/*', requireSession);
 
-  app.post('/api/storage-accounts/request-access', async (c) => {
+  app.post(
+    '/api/storage-accounts/request-access',
+    rateLimit({ bucket: 'storage-request-access', maxRequests: 5, windowSeconds: 3600 }),
+    async (c) => {
     const schema = z.object({
       email: z.string().trim().email('Please enter a valid Google account email').max(255).optional(),
     });
@@ -52,6 +56,21 @@ export function registerStorageRoutes(app: AppHono): void {
     const targetEmail = (parsed.data.email || authUser.email).toLowerCase();
     const now = new Date();
     const db = getDb();
+
+    // Avoid spamming admins if the same pending request already exists.
+    if (
+      authUser.driveAccessStatus === 'pending' &&
+      authUser.driveAccessEmail?.toLowerCase() === targetEmail
+    ) {
+      return c.json({
+        success: true,
+        data: {
+          driveAccessStatus: 'pending' as const,
+          driveAccessEmail: targetEmail,
+          driveAccessRequestedAt: authUser.driveAccessRequestedAt ?? now,
+        },
+      });
+    }
 
     await db
       .update(users)
@@ -182,7 +201,10 @@ export function registerStorageRoutes(app: AppHono): void {
     });
   });
 
-  app.post('/api/storage-accounts/:id/test', async (c) => {
+  app.post(
+    '/api/storage-accounts/:id/test',
+    rateLimit({ bucket: 'storage-test', maxRequests: 20, windowSeconds: 60 }),
+    async (c) => {
     const id = c.req.param('id');
     if (!isValidUuid(id)) {
       return c.json(
@@ -237,7 +259,10 @@ export function registerStorageRoutes(app: AppHono): void {
     }
   });
 
-  app.post('/api/storage-accounts/:id/refresh-quota', async (c) => {
+  app.post(
+    '/api/storage-accounts/:id/refresh-quota',
+    rateLimit({ bucket: 'storage-refresh-quota', maxRequests: 20, windowSeconds: 60 }),
+    async (c) => {
     const id = c.req.param('id');
     if (!isValidUuid(id)) {
       return c.json(
@@ -291,7 +316,10 @@ export function registerStorageRoutes(app: AppHono): void {
     }
   });
 
-  app.post('/api/storage-accounts/:id/sync', async (c) => {
+  app.post(
+    '/api/storage-accounts/:id/sync',
+    rateLimit({ bucket: 'storage-sync', maxRequests: 15, windowSeconds: 300 }),
+    async (c) => {
     const id = c.req.param('id');
     if (!isValidUuid(id)) {
       return c.json(
@@ -396,9 +424,57 @@ export function registerStorageRoutes(app: AppHono): void {
     }
 
     const now = new Date();
-    const emptyCreds = await encryptSecret('{}', getEnv().ENCRYPTION_KEY);
+    const encryptionKey = getEnv().ENCRYPTION_KEY;
+    const emptyCreds = await encryptSecret('{}', encryptionKey);
+
+    if (account.provider === 'google_drive' && account.credentialsEncrypted) {
+      try {
+        const parsedCreds = JSON.parse(
+          await decryptSecret(account.credentialsEncrypted, encryptionKey),
+        ) as { refreshToken?: string; accessToken?: string };
+        const tokenToRevoke = parsedCreds.refreshToken || parsedCreds.accessToken;
+        if (tokenToRevoke) {
+          scheduleBackground(revokeGoogleToken(tokenToRevoke));
+        }
+      } catch {
+        // Ignore malformed/legacy credentials during disconnect.
+      }
+    }
+
     await db.batch([
       db.update(files).set({ status: 'missing', updatedAt: now }).where(eq(files.storageAccountId, account.id)),
+      db
+        .update(uploads)
+        .set({
+          status: 'cancelled',
+          reservedBytes: 0,
+          errorCode: 'ACCOUNT_DISCONNECTED',
+          errorMessage: 'Storage account was disconnected',
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(uploads.storageAccountId, account.id),
+            inArray(uploads.status, ['queued', 'preparing', 'uploading', 'processing']),
+          ),
+        ),
+      db
+        .update(migrationJobs)
+        .set({
+          status: 'cancelled',
+          errorMessage: 'Storage account was disconnected',
+          updatedAt: now,
+          finishedAt: now,
+        })
+        .where(
+          and(
+            or(
+              eq(migrationJobs.sourceAccountId, account.id),
+              eq(migrationJobs.destinationAccountId, account.id),
+            ),
+            inArray(migrationJobs.status, ['queued', 'copying', 'verifying']),
+          ),
+        ),
       db
         .update(storageAccounts)
         .set({

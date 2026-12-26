@@ -178,8 +178,11 @@ export function resolvePreviewMime(mimeType: string, fileName?: string): string 
   return normalized || 'application/octet-stream';
 }
 
+const UNSAFE_TEXT_MIMES = new Set(['text/html', 'text/xml', 'application/xhtml+xml']);
+
 export function getPreviewKind(mimeType: string, fileName?: string): PreviewKind {
   const mime = resolvePreviewMime(mimeType, fileName);
+  if (UNSAFE_TEXT_MIMES.has(mime)) return 'other';
   if (PREVIEWABLE_IMAGE_MIMES.has(mime)) return 'image';
   if (PREVIEWABLE_VIDEO_MIMES.has(mime)) return 'video';
   if (PREVIEWABLE_AUDIO_MIMES.has(mime)) return 'audio';

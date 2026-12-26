@@ -254,6 +254,7 @@ export async function uploadFileInChunks(
 
             input.signal.addEventListener('abort', onAbort, { once: true });
             xhr.open('PUT', input.chunkUrl(initData.uploadId), true);
+            xhr.timeout = 120_000;
             xhr.withCredentials = withCredentials;
             const reservedHeaders = new Set([
               'content-type',
@@ -329,6 +330,11 @@ export async function uploadFileInChunks(
             xhr.onerror = () => {
               cleanup();
               reject(createUploadError('Network error during upload', 0, 'NETWORK_ERROR', undefined, true));
+            };
+
+            xhr.ontimeout = () => {
+              cleanup();
+              reject(createUploadError('Upload chunk timed out', 0, 'UPLOAD_TIMEOUT', undefined, true));
             };
 
             xhr.onabort = () => {

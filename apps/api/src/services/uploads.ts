@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { getEnv, scheduleBackground } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
 import { files, storageAccounts, uploads } from '../db/schema.js';
@@ -9,11 +9,28 @@ import type { ProviderFileMetadata, StorageProvider } from '../providers/types.j
 import { DEFAULT_UPLOAD_CHUNK_SIZE, streamInChunks } from './chunker.js';
 import { isAuthExpiredError } from './google-oauth.js';
 import { reserveDestinationAndCreateUpload, RoutingError } from './routing.js';
-import { getUserAccessForFolder } from './sharing.js';
+import { getUserAccessForFolder, refundShareUploadBudget } from './sharing.js';
 import { dispatchWebhookEvent } from './webhooks.js';
 
 const GOOGLE_DRIVE_CHUNK_ALIGN_BYTES = 256 * 1024;
 const ACTIVE_UPLOAD_TTL_MS = 60 * 60 * 1000;
+const REQUEST_IDEMPOTENCY_RE = /^req:([0-9a-f-]{36}):/i;
+
+function extractShareIdFromRequestKey(idempotencyKey: string | null | undefined): string | null {
+  if (!idempotencyKey) return null;
+  const match = REQUEST_IDEMPOTENCY_RE.exec(idempotencyKey);
+  return match ? match[1] : null;
+}
+
+async function refundExpiredRequestBudgetIfNeeded(
+  db: Database,
+  up: Pick<typeof uploads.$inferSelect, 'id' | 'idempotencyKey' | 'expectedSizeBytes' | 'errorCode'>,
+): Promise<void> {
+  const shareId = extractShareIdFromRequestKey(up.idempotencyKey);
+  if (!shareId || up.expectedSizeBytes <= 0) return;
+  if (up.errorCode && up.errorCode.endsWith('_REFUNDED')) return;
+  await refundShareUploadBudget(shareId, up.expectedSizeBytes, db);
+}
 
 export type FailoverReason = 'quota' | 'auth_expired' | 'provider_error';
 
@@ -316,7 +333,7 @@ async function failUploadSession(
       errorMessage: message,
       updatedAt: new Date(),
     })
-    .where(eq(uploads.id, upload.id));
+    .where(and(eq(uploads.id, upload.id), ne(uploads.status, 'completed')));
 
   await recordActivity(
     {
@@ -525,6 +542,9 @@ export async function processUploadChunk(input: {
   if (env.MAX_UPLOAD_SIZE > 0 && input.startByte + input.chunkLength > env.MAX_UPLOAD_SIZE) {
     throw new UploadChunkError(413, 'FILE_TOO_LARGE', 'File exceeds configured MAX_UPLOAD_SIZE');
   }
+  if (input.startByte + input.chunkLength > existing.expectedSizeBytes) {
+    throw new UploadChunkError(413, 'FILE_TOO_LARGE', 'Uploaded data exceeds the declared file size');
+  }
 
   const [account] = await db
     .select()
@@ -605,10 +625,14 @@ export async function processUploadChunk(input: {
         expiresAt: new Date(now.getTime() + ACTIVE_UPLOAD_TTL_MS),
         updatedAt: now,
       })
-      .where(eq(uploads.id, upload.id))
+      .where(and(eq(uploads.id, upload.id), eq(uploads.status, 'processing')))
       .returning();
 
-    return { upload: updated ?? { ...upload, status: 'uploading', uploadedBytes: nextUploaded }, completed: false as const };
+    if (!updated) {
+      throw new UploadChunkError(409, 'UPLOAD_CONFLICT', 'Upload state changed while chunk was processing');
+    }
+
+    return { upload: updated, completed: false as const };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Chunk upload failed';
     const failoverReason = getFailoverReason(err);
@@ -632,7 +656,7 @@ export async function processUploadChunk(input: {
           errorMessage: message,
           updatedAt: new Date(),
         })
-        .where(eq(uploads.id, upload.id));
+        .where(and(eq(uploads.id, upload.id), eq(uploads.status, 'processing')));
       if (shouldFailover) {
         throw new UploadChunkError(503, 'PROVIDER_FAILOVER_ELIGIBLE', message, {
           failedAccountId: account.id,
@@ -677,22 +701,45 @@ export async function cancelUpload(uploadId: string, userId: string): Promise<vo
     return;
   }
 
-  if (upload.providerUploadId) {
-    const [account] = await db
-      .select()
-      .from(storageAccounts)
-      .where(eq(storageAccounts.id, upload.storageAccountId))
-      .limit(1);
-    if (account) {
-      const adapter = await createProviderAdapter(account);
-      await adapter.abortUpload(upload.providerUploadId, upload.providerKey ?? undefined);
-    }
-  }
-
-  await db
+  const [claimed] = await db
     .update(uploads)
     .set({ status: 'cancelled', reservedBytes: 0, updatedAt: new Date() })
-    .where(eq(uploads.id, upload.id));
+    .where(
+      and(
+        eq(uploads.id, upload.id),
+        eq(uploads.userId, userId),
+        notInArray(uploads.status, ['processing', 'completed', 'failed', 'cancelled']),
+      ),
+    )
+    .returning({
+      id: uploads.id,
+      storageAccountId: uploads.storageAccountId,
+      providerUploadId: uploads.providerUploadId,
+      providerKey: uploads.providerKey,
+    });
+
+  if (!claimed) {
+    if (upload.status === 'processing') {
+      throw new Error('Cannot cancel upload while a chunk is actively processing');
+    }
+    return;
+  }
+
+  if (claimed.providerUploadId) {
+    try {
+      const [account] = await db
+        .select()
+        .from(storageAccounts)
+        .where(eq(storageAccounts.id, claimed.storageAccountId))
+        .limit(1);
+      if (account && account.status !== 'disconnected') {
+        const adapter = await createProviderAdapter(account);
+        await adapter.abortUpload(claimed.providerUploadId, claimed.providerKey ?? undefined);
+      }
+    } catch {
+      // Best-effort abort; upload is already cancelled and reservation released.
+    }
+  }
 }
 
 export async function cleanupExpiredUploads(): Promise<number> {
@@ -729,16 +776,28 @@ export async function cleanupExpiredUploads(): Promise<number> {
         }
       }
     }
-    await db
+    const nextErrorCode = extractShareIdFromRequestKey(up.idempotencyKey)
+      ? 'EXPIRED_REFUNDED'
+      : 'EXPIRED';
+    const [expiredRow] = await db
       .update(uploads)
       .set({
         status: 'failed',
         reservedBytes: 0,
-        errorCode: 'EXPIRED',
+        errorCode: nextErrorCode,
         errorMessage: 'Upload session expired',
         updatedAt: now,
       })
-      .where(eq(uploads.id, up.id));
+      .where(
+        and(
+          eq(uploads.id, up.id),
+          inArray(uploads.status, ['queued', 'preparing', 'uploading']),
+        ),
+      )
+      .returning({ id: uploads.id });
+    if (expiredRow) {
+      await refundExpiredRequestBudgetIfNeeded(db, up);
+    }
   }
 
   return expired.length;
@@ -769,31 +828,59 @@ export async function finalizeUploadRecord(
     .limit(1);
 
   const ext = getFileExtension(upload.fileName);
-  let insertedNew = false;
+  const now = new Date();
   let fileRow = existingByProvider;
   if (!fileRow) {
-    const inserted = await db
-      .insert(files)
-      .values({
-        userId: upload.userId,
-        folderId: upload.folderId,
-        storageAccountId: upload.storageAccountId,
-        providerFileId: meta.providerFileId,
-        name: upload.fileName,
-        mimeType: upload.mimeType,
-        extension: ext,
-        sizeBytes: meta.sizeBytes || actualSize,
-        checksum: meta.checksum ?? null,
-        providerEtag: meta.eTag ?? null,
-        providerModifiedAt: meta.modifiedAt ?? new Date(),
-        status: 'active',
-      })
-      .onConflictDoNothing()
-      .returning();
+    const newFileId = crypto.randomUUID();
+    const fileSizeBytes = meta.sizeBytes || actualSize;
+    // Execute file insert, conditional quota bump (changes() > 0), and upload completion in one atomic D1 batch.
+    const [insertResult] = await db.batch([
+      db
+        .insert(files)
+        .values({
+          id: newFileId,
+          userId: upload.userId,
+          folderId: upload.folderId,
+          storageAccountId: upload.storageAccountId,
+          providerFileId: meta.providerFileId,
+          name: upload.fileName,
+          mimeType: upload.mimeType,
+          extension: ext,
+          sizeBytes: fileSizeBytes,
+          checksum: meta.checksum ?? null,
+          providerEtag: meta.eTag ?? null,
+          providerModifiedAt: meta.modifiedAt ?? now,
+          status: 'active',
+        })
+        .onConflictDoNothing()
+        .returning(),
+      db
+        .update(storageAccounts)
+        .set({
+          quotaUsedBytes: sql`coalesce(${storageAccounts.quotaUsedBytes}, 0) + ${fileSizeBytes}`,
+          quotaAvailableBytes: sql`CASE WHEN ${storageAccounts.quotaAvailableBytes} IS NOT NULL THEN max(0, ${storageAccounts.quotaAvailableBytes} - ${fileSizeBytes}) ELSE NULL END`,
+          updatedAt: now,
+        })
+        .where(sql`${storageAccounts.id} = ${upload.storageAccountId} AND changes() > 0`),
+      db
+        .update(uploads)
+        .set({
+          status: 'completed',
+          uploadedBytes: fileSizeBytes,
+          reservedBytes: 0,
+          fileId: sql`coalesce((SELECT ${files.id} FROM ${files} WHERE ${files.storageAccountId} = ${upload.storageAccountId} AND ${files.providerFileId} = ${meta.providerFileId}), ${newFileId})`,
+          errorCode: null,
+          errorMessage: null,
+          updatedAt: now,
+        })
+        .where(and(eq(uploads.id, upload.id), isNull(uploads.fileId))),
+    ]);
 
+    const inserted = Array.isArray(insertResult)
+      ? (insertResult as Array<typeof files.$inferSelect>)
+      : [];
     if (inserted[0]) {
       fileRow = inserted[0];
-      insertedNew = true;
     } else {
       const [refetched] = await db
         .select()
@@ -810,10 +897,10 @@ export async function finalizeUploadRecord(
       }
       fileRow = refetched;
     }
+    return fileRow;
   }
 
-  const now = new Date();
-  const uploadCompleteUpdate = db
+  await db
     .update(uploads)
     .set({
       status: 'completed',
@@ -825,23 +912,6 @@ export async function finalizeUploadRecord(
       updatedAt: now,
     })
     .where(and(eq(uploads.id, upload.id), isNull(uploads.fileId)));
-
-  if (insertedNew) {
-    // Only adjust cached quota when the preceding uploads UPDATE actually transitioned fileId from NULL.
-    await db.batch([
-      uploadCompleteUpdate,
-      db
-        .update(storageAccounts)
-        .set({
-          quotaUsedBytes: sql`coalesce(${storageAccounts.quotaUsedBytes}, 0) + ${fileRow.sizeBytes}`,
-          quotaAvailableBytes: sql`CASE WHEN ${storageAccounts.quotaAvailableBytes} IS NOT NULL THEN max(0, ${storageAccounts.quotaAvailableBytes} - ${fileRow.sizeBytes}) ELSE NULL END`,
-          updatedAt: now,
-        })
-        .where(sql`${storageAccounts.id} = ${upload.storageAccountId} AND changes() > 0`),
-    ]);
-  } else {
-    await uploadCompleteUpdate;
-  }
 
   return fileRow;
 }
@@ -873,7 +943,10 @@ export async function refundAccountQuotas(
       })
       .where(eq(storageAccounts.id, accountId)),
   );
-  await db.batch(updates as [typeof updates[0], ...typeof updates]);
+  for (let i = 0; i < updates.length; i += 50) {
+    const slice = updates.slice(i, i + 50);
+    await db.batch(slice as [typeof slice[0], ...typeof slice]);
+  }
 }
 
 export async function reconcileStaleUploads(staleBeforeMs = 2 * 60 * 1000): Promise<number> {
@@ -905,18 +978,25 @@ export async function reconcileStaleUploads(staleBeforeMs = 2 * 60 * 1000): Prom
 
     if (!account || account.status === 'disconnected') {
       if (!account || up.expiresAt < now) {
-        await db
+        const failCode = extractShareIdFromRequestKey(up.idempotencyKey)
+          ? 'PROVIDER_UNAVAILABLE_REFUNDED'
+          : 'PROVIDER_UNAVAILABLE';
+        const [failedRow] = await db
           .update(uploads)
           .set({
             status: 'failed',
             reservedBytes: 0,
-            errorCode: 'PROVIDER_UNAVAILABLE',
+            errorCode: failCode,
             errorMessage: !account
               ? 'Storage account missing during reconciliation'
               : 'Storage account disconnected during upload',
             updatedAt: now,
           })
-          .where(eq(uploads.id, up.id));
+          .where(and(eq(uploads.id, up.id), inArray(uploads.status, ['processing', 'uploading'])))
+          .returning({ id: uploads.id });
+        if (failedRow) {
+          await refundExpiredRequestBudgetIfNeeded(db, up);
+        }
         reconciled += 1;
       }
       continue;
@@ -957,30 +1037,44 @@ export async function reconcileStaleUploads(staleBeforeMs = 2 * 60 * 1000): Prom
         if (up.providerUploadId) {
           await adapter.abortUpload(up.providerUploadId, up.providerKey ?? undefined);
         }
-        await db
+        const failCode = extractShareIdFromRequestKey(up.idempotencyKey)
+          ? 'EXPIRED_REFUNDED'
+          : 'EXPIRED';
+        const [failedRow] = await db
           .update(uploads)
           .set({
             status: 'failed',
             reservedBytes: 0,
-            errorCode: 'EXPIRED',
+            errorCode: failCode,
             errorMessage: 'Upload session expired without provider completion',
             updatedAt: now,
           })
-          .where(eq(uploads.id, up.id));
+          .where(and(eq(uploads.id, up.id), inArray(uploads.status, ['processing', 'uploading'])))
+          .returning({ id: uploads.id });
+        if (failedRow) {
+          await refundExpiredRequestBudgetIfNeeded(db, up);
+        }
         reconciled += 1;
       }
     } catch (err) {
       if (up.expiresAt < now && isAuthExpiredError(err)) {
-        await db
+        const failCode = extractShareIdFromRequestKey(up.idempotencyKey)
+          ? 'PROVIDER_UNAVAILABLE_REFUNDED'
+          : 'PROVIDER_UNAVAILABLE';
+        const [failedRow] = await db
           .update(uploads)
           .set({
             status: 'failed',
             reservedBytes: 0,
-            errorCode: 'PROVIDER_UNAVAILABLE',
+            errorCode: failCode,
             errorMessage: err instanceof Error ? err.message : 'Storage account authorization expired',
             updatedAt: now,
           })
-          .where(eq(uploads.id, up.id));
+          .where(and(eq(uploads.id, up.id), inArray(uploads.status, ['processing', 'uploading'])))
+          .returning({ id: uploads.id });
+        if (failedRow) {
+          await refundExpiredRequestBudgetIfNeeded(db, up);
+        }
         reconciled += 1;
       }
       // Leave transient errors in current state so a subsequent reconciliation pass can retry.

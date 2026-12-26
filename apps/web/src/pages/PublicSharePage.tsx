@@ -109,10 +109,16 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
   const passwordId = useId();
   const imgRef = useRef<HTMLImageElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragCounterRef = useRef(0);
   const loadControllerRef = useRef<AbortController | null>(null);
   const loadRequestIdRef = useRef(0);
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
   const uploadIdsRef = useRef<Map<string, string>>(new Map());
+  const cancelledItemsRef = useRef<Set<string>>(new Set());
+  const pendingUploadsRef = useRef<Array<{ itemId: string; file: File }>>([]);
+  const activeUploadsRef = useRef(0);
+  const reservedBytesRef = useRef<Map<string, number>>(new Map());
+  const MAX_CONCURRENT_REQUEST_UPLOADS = 3;
 
   const [data, setData] = useState<PublicShareResponse | null>(null);
   const [folderState, setFolderState] = useState<{
@@ -143,6 +149,12 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
     }
     uploadControllersRef.current.clear();
     uploadIdsRef.current.clear();
+    cancelledItemsRef.current.clear();
+    pendingUploadsRef.current = [];
+    activeUploadsRef.current = 0;
+    reservedBytesRef.current.clear();
+    dragCounterRef.current = 0;
+    setIsDragging(false);
     setUploadItems([]);
   }, [token]);
 
@@ -168,11 +180,140 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
     }
   }, [token]);
 
+  const runRequestUploadRef = useRef<(itemId: string, file: File) => void>(() => {});
+
+  const pumpRequestQueue = useCallback(() => {
+    while (
+      activeUploadsRef.current < MAX_CONCURRENT_REQUEST_UPLOADS &&
+      pendingUploadsRef.current.length > 0
+    ) {
+      const next = pendingUploadsRef.current.shift()!;
+      if (cancelledItemsRef.current.has(next.itemId)) {
+        reservedBytesRef.current.delete(next.itemId);
+        continue;
+      }
+      activeUploadsRef.current += 1;
+      runRequestUploadRef.current(next.itemId, next.file);
+    }
+  }, []);
+
+  const runRequestUpload = useCallback(
+    (itemId: string, file: File) => {
+      if (!token) {
+        activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
+        reservedBytesRef.current.delete(itemId);
+        return;
+      }
+      const controller = new AbortController();
+      uploadControllersRef.current.set(itemId, controller);
+      const encodedToken = encodeURIComponent(token);
+
+      void uploadFileInChunks({
+        file,
+        initUrl: `/api/public/requests/${encodedToken}/init`,
+        chunkUrl: (uploadId) =>
+          `/api/public/requests/${encodedToken}/chunk/${encodeURIComponent(uploadId)}`,
+        cancelUrl: (uploadId) =>
+          `/api/public/requests/${encodedToken}/cancel/${encodeURIComponent(uploadId)}`,
+        initBody: {
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          sizeBytes: file.size,
+        },
+        allowFailover: true,
+        withCredentials: true,
+        idempotencyKey: crypto.randomUUID(),
+        signal: controller.signal,
+        onStatusChange: (status) => {
+          setUploadItems((prev) =>
+            prev.map((item) => (item.id === itemId ? { ...item, status } : item)),
+          );
+        },
+        onProgress: (progress) => {
+          if (progress.uploadId) {
+            uploadIdsRef.current.set(itemId, progress.uploadId);
+          } else {
+            uploadIdsRef.current.delete(itemId);
+          }
+          setUploadItems((prev) =>
+            prev.map((item) =>
+              item.id === itemId
+                ? { ...item, uploadedBytes: progress.uploadedBytes }
+                : item,
+            ),
+          );
+        },
+      })
+        .then(() => {
+          uploadControllersRef.current.delete(itemId);
+          uploadIdsRef.current.delete(itemId);
+          reservedBytesRef.current.delete(itemId);
+          if (cancelledItemsRef.current.has(itemId)) {
+            setUploadItems((prev) =>
+              prev.map((item) => (item.id === itemId ? { ...item, status: 'cancelled' } : item)),
+            );
+            return;
+          }
+          setUploadItems((prev) =>
+            prev.map((item) =>
+              item.id === itemId
+                ? { ...item, status: 'completed', uploadedBytes: file.size }
+                : item,
+            ),
+          );
+          void refreshMeta();
+        })
+        .catch((err) => {
+          uploadControllersRef.current.delete(itemId);
+          uploadIdsRef.current.delete(itemId);
+          reservedBytesRef.current.delete(itemId);
+          const aborted =
+            controller.signal.aborted ||
+            cancelledItemsRef.current.has(itemId) ||
+            (err instanceof Error && err.message === 'ABORTED');
+          if (aborted) return;
+          setUploadItems((prev) =>
+            prev.map((item) =>
+              item.id === itemId
+                ? {
+                    ...item,
+                    status: 'error',
+                    error: err instanceof Error ? err.message : 'Upload failed',
+                  }
+                : item,
+            ),
+          );
+          void refreshMeta();
+        })
+        .finally(() => {
+          activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
+          pumpRequestQueue();
+        });
+    },
+    [token, refreshMeta, pumpRequestQueue],
+  );
+
+  runRequestUploadRef.current = runRequestUpload;
+
   const cancelRequestUpload = useCallback(
     (itemId: string) => {
+      cancelledItemsRef.current.add(itemId);
+      reservedBytesRef.current.delete(itemId);
+      pendingUploadsRef.current = pendingUploadsRef.current.filter((item) => item.itemId !== itemId);
       const controller = uploadControllersRef.current.get(itemId);
-      controller?.abort();
-      uploadControllersRef.current.delete(itemId);
+      if (controller) {
+        // chunk-uploader handles POST cancelUrl on abort; avoid double-POSTing cancel.
+        controller.abort();
+        uploadControllersRef.current.delete(itemId);
+        uploadIdsRef.current.delete(itemId);
+        setUploadItems((prev) =>
+          prev.map((item) => (item.id === itemId ? { ...item, status: 'cancelled' } : item)),
+        );
+        window.setTimeout(() => {
+          void refreshMeta();
+        }, 250);
+        return;
+      }
       const serverUploadId = uploadIdsRef.current.get(itemId);
       uploadIdsRef.current.delete(itemId);
       if (token && serverUploadId) {
@@ -198,6 +339,14 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
       const filesToUpload = Array.from(fileList);
       if (filesToUpload.length === 0) return;
 
+      let inflightReserved = 0;
+      for (const bytes of reservedBytesRef.current.values()) {
+        inflightReserved += bytes;
+      }
+
+      const queuedNow: Array<{ itemId: string; file: File }> = [];
+      const newItems: RequestUploadItem[] = [];
+
       for (const file of filesToUpload) {
         const itemId = crypto.randomUUID();
         if (
@@ -205,119 +354,53 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
           data.maxFileSizeBytes !== null &&
           file.size > data.maxFileSizeBytes
         ) {
-          setUploadItems((prev) => [
-            {
-              id: itemId,
-              name: file.name,
-              sizeBytes: file.size,
-              uploadedBytes: 0,
-              status: 'error',
-              error: `Exceeds max file size (${formatBytes(data.maxFileSizeBytes)})`,
-            },
-            ...prev,
-          ]);
-          continue;
-        }
-
-        if (
-          data.remainingTotalBytes !== undefined &&
-          data.remainingTotalBytes !== null &&
-          file.size > data.remainingTotalBytes
-        ) {
-          setUploadItems((prev) => [
-            {
-              id: itemId,
-              name: file.name,
-              sizeBytes: file.size,
-              uploadedBytes: 0,
-              status: 'error',
-              error: `Exceeds remaining upload space (${formatBytes(data.remainingTotalBytes)})`,
-            },
-            ...prev,
-          ]);
-          continue;
-        }
-
-        const controller = new AbortController();
-        uploadControllersRef.current.set(itemId, controller);
-        setUploadItems((prev) => [
-          {
+          newItems.push({
             id: itemId,
             name: file.name,
             sizeBytes: file.size,
             uploadedBytes: 0,
-            status: 'preparing',
-          },
-          ...prev,
-        ]);
-
-        const encodedToken = encodeURIComponent(token);
-        void uploadFileInChunks({
-          file,
-          initUrl: `/api/public/requests/${encodedToken}/init`,
-          chunkUrl: (uploadId) =>
-            `/api/public/requests/${encodedToken}/chunk/${encodeURIComponent(uploadId)}`,
-          cancelUrl: (uploadId) =>
-            `/api/public/requests/${encodedToken}/cancel/${encodeURIComponent(uploadId)}`,
-          initBody: {
-            fileName: file.name,
-            mimeType: file.type || 'application/octet-stream',
-            sizeBytes: file.size,
-          },
-          allowFailover: true,
-          withCredentials: true,
-          idempotencyKey: crypto.randomUUID(),
-          signal: controller.signal,
-          onStatusChange: (status) => {
-            setUploadItems((prev) =>
-              prev.map((item) => (item.id === itemId ? { ...item, status } : item)),
-            );
-          },
-          onProgress: (progress) => {
-            if (progress.uploadId) {
-              uploadIdsRef.current.set(itemId, progress.uploadId);
-            }
-            setUploadItems((prev) =>
-              prev.map((item) =>
-                item.id === itemId
-                  ? { ...item, uploadedBytes: progress.uploadedBytes }
-                  : item,
-              ),
-            );
-          },
-        })
-          .then(() => {
-            uploadControllersRef.current.delete(itemId);
-            uploadIdsRef.current.delete(itemId);
-            setUploadItems((prev) =>
-              prev.map((item) =>
-                item.id === itemId
-                  ? { ...item, status: 'completed', uploadedBytes: file.size }
-                  : item,
-              ),
-            );
-            void refreshMeta();
-          })
-          .catch((err) => {
-            uploadControllersRef.current.delete(itemId);
-            const aborted = controller.signal.aborted || (err instanceof Error && err.message === 'ABORTED');
-            if (aborted) return;
-            setUploadItems((prev) =>
-              prev.map((item) =>
-                item.id === itemId
-                  ? {
-                      ...item,
-                      status: 'error',
-                      error: err instanceof Error ? err.message : 'Upload failed',
-                    }
-                  : item,
-              ),
-            );
-            void refreshMeta();
+            status: 'error',
+            error: `Exceeds max file size (${formatBytes(data.maxFileSizeBytes)})`,
           });
+          continue;
+        }
+
+        if (data.remainingTotalBytes !== undefined && data.remainingTotalBytes !== null) {
+          const effectiveRemaining = Math.max(0, data.remainingTotalBytes - inflightReserved);
+          if (file.size > effectiveRemaining) {
+            newItems.push({
+              id: itemId,
+              name: file.name,
+              sizeBytes: file.size,
+              uploadedBytes: 0,
+              status: 'error',
+              error: `Exceeds remaining upload space (${formatBytes(effectiveRemaining)})`,
+            });
+            continue;
+          }
+          inflightReserved += file.size;
+          reservedBytesRef.current.set(itemId, file.size);
+        }
+
+        newItems.push({
+          id: itemId,
+          name: file.name,
+          sizeBytes: file.size,
+          uploadedBytes: 0,
+          status: 'preparing',
+        });
+        queuedNow.push({ itemId, file });
+      }
+
+      if (newItems.length > 0) {
+        setUploadItems((prev) => [...newItems, ...prev]);
+      }
+      if (queuedNow.length > 0) {
+        pendingUploadsRef.current.push(...queuedNow);
+        pumpRequestQueue();
       }
     },
-    [token, data, refreshMeta],
+    [token, data, pumpRequestQueue],
   );
 
   const load = useCallback(async () => {
@@ -502,7 +585,7 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                 id={passwordId}
                 type="password"
                 required
-                autoComplete="current-password"
+                autoComplete="off"
                 placeholder="Share password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -578,16 +661,57 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
             </div>
 
             <div
-              onDragOver={(e) => {
+              onDragEnter={(e) => {
                 e.preventDefault();
+                dragCounterRef.current += 1;
                 setIsDragging(true);
               }}
-              onDragLeave={() => setIsDragging(false)}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+                if (dragCounterRef.current === 0) {
+                  setIsDragging(false);
+                }
+              }}
               onDrop={(e) => {
                 e.preventDefault();
+                dragCounterRef.current = 0;
                 setIsDragging(false);
-                if (e.dataTransfer.files?.length) {
-                  enqueueRequestFiles(e.dataTransfer.files);
+                const dataItems = e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+                const droppedFiles: File[] = [];
+                const rejectedDirs: RequestUploadItem[] = [];
+
+                if (dataItems.length > 0 && dataItems.some((item) => typeof item.webkitGetAsEntry === 'function')) {
+                  for (const item of dataItems) {
+                    if (item.kind !== 'file') continue;
+                    const entry = item.webkitGetAsEntry?.();
+                    if (entry?.isDirectory) {
+                      rejectedDirs.push({
+                        id: crypto.randomUUID(),
+                        name: entry.name || 'Folder',
+                        sizeBytes: 0,
+                        uploadedBytes: 0,
+                        status: 'error',
+                        error: 'Folders cannot be dropped directly. Please select files or upload a ZIP.',
+                      });
+                      continue;
+                    }
+                    const file = item.getAsFile();
+                    if (file) droppedFiles.push(file);
+                  }
+                } else if (e.dataTransfer.files?.length) {
+                  droppedFiles.push(...Array.from(e.dataTransfer.files));
+                }
+
+                if (rejectedDirs.length > 0) {
+                  setUploadItems((prev) => [...rejectedDirs, ...prev]);
+                }
+                if (droppedFiles.length > 0) {
+                  enqueueRequestFiles(droppedFiles);
                 }
               }}
               className={`rounded-2xl border-2 border-dashed p-8 sm:p-10 text-center space-y-3 transition-colors ${

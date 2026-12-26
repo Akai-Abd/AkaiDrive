@@ -2,7 +2,8 @@ import { desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/index.js';
 import { uploads } from '../db/schema.js';
-import { isValidUuid } from '../lib/validation.js';
+import { rateLimit } from '../lib/rate-limit.js';
+import { isValidUuid, readBodyBounded } from '../lib/validation.js';
 import { isTargetWithinApiKeyScope, requireApiKey, requireSession } from '../middleware/auth.js';
 import { RoutingError } from '../services/routing.js';
 import {
@@ -123,8 +124,8 @@ export async function executeChunkUpload(
       chunk = new Uint8Array(0);
       chunkLength = 0;
     } else {
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      if (buf.byteLength > MAX_CHUNK_REQUEST_BYTES) {
+      const buf = await readBodyBounded(c.req.raw.body, MAX_CHUNK_REQUEST_BYTES);
+      if (!buf) {
         throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
       }
       chunk = buf;
@@ -182,7 +183,24 @@ export function registerUploadRoutes(app: AppHono): void {
   app.get('/api/uploads', requireSession, async (c) => {
     const db = getDb();
     const rows = await db
-      .select()
+      .select({
+        id: uploads.id,
+        userId: uploads.userId,
+        folderId: uploads.folderId,
+        storageAccountId: uploads.storageAccountId,
+        fileName: uploads.fileName,
+        mimeType: uploads.mimeType,
+        expectedSizeBytes: uploads.expectedSizeBytes,
+        uploadedBytes: uploads.uploadedBytes,
+        reservedBytes: uploads.reservedBytes,
+        status: uploads.status,
+        errorCode: uploads.errorCode,
+        errorMessage: uploads.errorMessage,
+        fileId: uploads.fileId,
+        expiresAt: uploads.expiresAt,
+        createdAt: uploads.createdAt,
+        updatedAt: uploads.updatedAt,
+      })
       .from(uploads)
       .where(eq(uploads.userId, c.get('authUser')!.id))
       .orderBy(desc(uploads.createdAt))
@@ -229,15 +247,24 @@ export function registerUploadRoutes(app: AppHono): void {
       await cancelUpload(id, c.get('authUser')!.id);
       return c.json({ success: true, data: { cancelled: true } });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Not found';
+      const isConflict = /actively processing|cannot cancel/i.test(msg);
       return c.json(
-        { success: false, error: { code: 'NOT_FOUND', message: err instanceof Error ? err.message : 'Not found' } },
-        404,
+        {
+          success: false,
+          error: { code: isConflict ? 'UPLOAD_CONFLICT' : 'NOT_FOUND', message: msg },
+        },
+        isConflict ? 409 : 404,
       );
     }
   });
 
   // External Developer Upload API (multipart via Web FormData; subject to Cloudflare's 100 MB request cap)
-  app.post('/api/v1/uploads', requireApiKey, async (c) => {
+  app.post(
+    '/api/v1/uploads',
+    rateLimit({ bucket: 'api-v1-upload', maxRequests: 30, windowSeconds: 60 }),
+    requireApiKey,
+    async (c) => {
     const user = c.get('authUser')!;
     let form: FormData;
     try {

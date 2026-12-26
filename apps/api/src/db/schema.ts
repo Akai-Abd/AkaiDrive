@@ -57,19 +57,26 @@ export const sessions = sqliteTable(
     userAgent: text('user_agent'),
     createdAt: nowDate('created_at'),
   },
-  (t) => [index('sessions_user_idx').on(t.userId)],
+  (t) => [
+    index('sessions_user_idx').on(t.userId),
+    index('sessions_expires_at_idx').on(t.expiresAt),
+  ],
 );
 
-export const passwordResetTokens = sqliteTable('password_reset_tokens', {
-  id: uuidId(),
-  userId: text('user_id')
-    .notNull()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  tokenHash: text('token_hash').notNull().unique(),
-  expiresAt: integer('expires_at', { mode: 'timestamp_ms' }).notNull(),
-  usedAt: nullableDate('used_at'),
-  createdAt: nowDate('created_at'),
-});
+export const passwordResetTokens = sqliteTable(
+  'password_reset_tokens',
+  {
+    id: uuidId(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiresAt: integer('expires_at', { mode: 'timestamp_ms' }).notNull(),
+    usedAt: nullableDate('used_at'),
+    createdAt: nowDate('created_at'),
+  },
+  (t) => [index('password_reset_tokens_expires_at_idx').on(t.expiresAt)],
+);
 
 export const settings = sqliteTable('settings', {
   key: text('key').primaryKey(),
@@ -150,7 +157,10 @@ export const folders = sqliteTable(
     createdAt: nowDate('created_at'),
     updatedAt: nowDate('updated_at'),
   },
-  (t) => [index('folders_user_parent_idx').on(t.userId, t.parentId, t.deletedAt)],
+  (t) => [
+    index('folders_user_parent_idx').on(t.userId, t.parentId, t.deletedAt),
+    index('folders_deleted_at_idx').on(t.deletedAt),
+  ],
 );
 
 export const files = sqliteTable(
@@ -188,6 +198,8 @@ export const files = sqliteTable(
   },
   (t) => [
     index('files_user_folder_status_idx').on(t.userId, t.folderId, t.status),
+    index('files_folder_status_idx').on(t.folderId, t.status),
+    index('files_status_purge_idx').on(t.status, t.purgeAfterAt),
     index('files_user_checksum_size_idx').on(t.userId, t.checksum, t.sizeBytes),
     uniqueIndex('files_storage_provider_id_idx').on(t.storageAccountId, t.providerFileId),
   ],
@@ -229,6 +241,7 @@ export const uploads = sqliteTable(
   },
   (t) => [
     index('uploads_account_status_expires_idx').on(t.storageAccountId, t.status, t.expiresAt),
+    index('uploads_status_expires_idx').on(t.status, t.expiresAt),
     index('uploads_user_idx').on(t.userId, t.createdAt),
     uniqueIndex('uploads_user_idempotency_idx').on(t.userId, t.idempotencyKey),
   ],
@@ -301,7 +314,12 @@ export const permissions = sqliteTable(
     allowDelete: integer('allow_delete', { mode: 'boolean' }).notNull().default(false),
     createdAt: nowDate('created_at'),
   },
-  (t) => [index('permissions_grantee_idx').on(t.granteeUserId)],
+  (t) => [
+    index('permissions_grantee_idx').on(t.granteeUserId),
+    index('permissions_invited_by_idx').on(t.invitedById),
+    index('permissions_folder_grantee_idx').on(t.folderId, t.granteeUserId),
+    index('permissions_file_grantee_idx').on(t.fileId, t.granteeUserId),
+  ],
 );
 
 export const activities = sqliteTable(
@@ -375,7 +393,10 @@ export const migrationJobs = sqliteTable(
     updatedAt: nowDate('updated_at'),
     finishedAt: nullableDate('finished_at'),
   },
-  (t) => [index('migration_jobs_user_status_idx').on(t.userId, t.status)],
+  (t) => [
+    index('migration_jobs_user_status_idx').on(t.userId, t.status),
+    index('migration_jobs_file_status_idx').on(t.fileId, t.status),
+  ],
 );
 
 export const routingRules = sqliteTable(

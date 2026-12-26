@@ -16,7 +16,7 @@ Connect multiple Google Drive accounts into one intelligent storage platform.
 | Product category     | Cloud Storage Management                         |
 | Document type        | Product & Technical Architecture Specification   |
 | Version              | 2.2 (Tier 1 & Tier 2 Roadmap Release)          |
-| Status               | Implemented (`https://cloudex.eu.cc`; S3-compatible adapter deferred) |
+| Status               | Implemented (`https://cloudex.eu.cc`; Google Drive only) |
 | Target platform      | Web application (React 18 SPA + Hono Edge API)   |
 | Deployment           | Cloudflare Workers + Static Assets + D1 + Cron   |
 | Primary audience     | Individuals, developers, small teams             |
@@ -1338,25 +1338,25 @@ Requirements:
 
 # **9. Database Architecture (Cloudflare D1 / SQLite)**
 
-AkaiDrive maintains an 18-table metadata database on **Cloudflare D1 (SQLite)** managed with Drizzle ORM (`apps/api/src/db/schema.ts` and migrations `0000_nice_ulik.sql`, `0001_yummy_speed_demon.sql`, `0002_parallel_the_captain.sql`).
+AkaiDrive maintains an 18-table metadata database on **Cloudflare D1 (SQLite)** managed with Drizzle ORM (`apps/api/src/db/schema.ts` and migrations `0000_nice_ulik.sql`, `0001_yummy_speed_demon.sql`, `0002_parallel_the_captain.sql`, `0003_wild_alex_power.sql`).
 
 | Table | Purpose |
 | :--- | :--- |
 | `users` | User accounts, roles (`admin`/`user`), PBKDF2 hashes, Drive approval status, routing prefs |
-| `sessions` | HTTP-only session token hashes (`SHA-256`) and expiry |
-| `password_reset_tokens` | Expiring single-use password reset token hashes |
+| `sessions` | HTTP-only session token hashes (`SHA-256`) and expiry (`sessions_expires_at_idx` via `0003_wild_alex_power.sql`) |
+| `password_reset_tokens` | Expiring single-use password reset token hashes (`password_reset_tokens_expires_at_idx` via `0003_wild_alex_power.sql`) |
 | `settings` | Admin settings (`google_client_id`, encrypted secret, `recycle_retention_days`, `email_verification_required`) |
 | `storage_accounts` | Connected Google Drives, `AES-256-GCM` encrypted OAuth credentials, quota & sync cursors, `low_space_alert_pct`, `last_alerted_at` |
 | `routing_state` | Per-user `lastRoundRobinAccountId` cursor |
-| `folders` | Virtual folder hierarchy and soft-delete timestamps |
-| `files` | File metadata, `providerFileId`, MIME/extension, checksum, conflict payload, recycle timestamps (unique index on `(storage_account_id, provider_file_id)` via `0001_yummy_speed_demon.sql`, checksum index `files_user_checksum_size_idx` via `0002_parallel_the_captain.sql`) |
-| `uploads` | Resumable upload sessions, byte progress, `partsJson`, reservations, idempotency keys |
+| `folders` | Virtual folder hierarchy and soft-delete timestamps (`folders_deleted_at_idx` via `0003_wild_alex_power.sql`) |
+| `files` | File metadata, `providerFileId`, MIME/extension, checksum, conflict payload, recycle timestamps (unique index on `(storage_account_id, provider_file_id)` via `0001_yummy_speed_demon.sql`, `files_user_checksum_size_idx` via `0002_parallel_the_captain.sql`, `files_folder_status_idx` and `files_status_purge_idx` via `0003_wild_alex_power.sql`) |
+| `uploads` | Resumable upload sessions, byte progress, `partsJson`, reservations, idempotency keys (`uploads_status_expires_idx` via `0003_wild_alex_power.sql`) |
 | `api_keys` | Developer API key hashes (`akd_live_...`), prefixes, `scopes_json`, optional `scoped_folder_id`, revocations |
 | `shares` | Public share & drop-zone link hashes, `mode` (`view`/`upload`), optional passwords, expiration, `max_file_size_bytes`, `max_total_bytes`, `uploaded_total_bytes`, `max_downloads`, `access_count`, `last_accessed_at` |
-| `permissions` | Private user grants on files/folders (`viewer` / `editor`) |
+| `permissions` | Private user grants on files/folders (`viewer` / `editor`; `permissions_invited_by_idx`, `permissions_folder_grantee_idx`, `permissions_file_grantee_idx` via `0003_wild_alex_power.sql`) |
 | `activities` | Audit log events |
 | `sync_jobs` | Google Drive synchronization run history and per-item failure diagnostics |
-| `migration_jobs` | Cross-account streaming file migration jobs, chunk progress, destination IDs, and cleanup state |
+| `migration_jobs` | Cross-account streaming file migration jobs, chunk progress, destination IDs, and cleanup state (`migration_jobs_file_status_idx` via `0003_wild_alex_power.sql`) |
 | `routing_rules` | Conditional upload routing rules (folder, MIME prefix, extension, size bounds, target Drive/policy override) |
 | `webhooks` | Outbound webhook endpoints, `AES-256-GCM` encrypted signing secrets, subscribed events, last status |
 | `webhook_deliveries` | Outbound webhook delivery audit log (pruned to latest `50` per webhook) |
@@ -1781,7 +1781,7 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 | Streaming Uploads  | Shared `16 MiB` sequential chunk uploader (`chunk-uploader.ts`) |
 | Archive Downloads  | Zero-buffer ZIP STORE stream (`200` files / `2 GiB` cap) |
 | Rate Limiting      | Cloudflare Cache API per-IP sliding/fixed windows        |
-| Testing            | Vitest 2 (18 test suites / 168 unit & integration tests) |
+| Testing            | Vitest 2 (19 test suites / 185 unit & integration tests) |
 | Legal & Branding   | Public `/privacy`, `/terms`, `/logo.png`, Verified GCP Brand |
 
 ---
@@ -1804,11 +1804,11 @@ These decisions need confirmation before finalizing the engineering specificatio
 | Should deleted files be permanently deleted immediately? | No                              |
 | Should upload retries automatically change providers?    | **Resolved** — Yes when auto-routed; strictly respects manual Drive pins (`FR-UPLOAD-008`) |
 | Should users be allowed to access admin settings?        | Admin only                      |
-| Should S3-compatible providers (R2 / B2 / MinIO) be added? | **Not implemented / deferred** (`ProviderType` remains `'google_drive'`) |
+| Should S3-compatible / multi-cloud providers be added? | **Removed from roadmap** (`ProviderType` remains `'google_drive'`) |
 
 # **21. Final Product Definition**
 
-AkaiDrive is a self-hosted unified storage management platform that abstracts multiple independent cloud storage providers into a single file-management experience.
+AkaiDrive is a self-hosted unified storage management platform that abstracts multiple independent Google Drive accounts into a single file-management experience.
 
 Its core functionality consists of five interconnected systems:
 
@@ -1816,7 +1816,7 @@ Its core functionality consists of five interconnected systems:
 
 **1. Unified Storage Layer**
 
-Connect and manage independent storage providers.
+Connect and manage independent Google Drive accounts.
 
 **2. Intelligent Routing Engine**
 

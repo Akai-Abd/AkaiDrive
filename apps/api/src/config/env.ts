@@ -57,11 +57,17 @@ export function runWithEnv<T>(
 }
 
 export function scheduleBackground(promise: Promise<unknown>): void {
+  const tracked = promise.catch((err) => {
+    console.error(
+      'Background task failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+  });
   const store = envStorage.getStore();
   if (store?.waitUntil) {
-    store.waitUntil(promise.catch(() => undefined));
+    store.waitUntil(tracked);
   } else {
-    void promise.catch(() => undefined);
+    void tracked;
   }
 }
 

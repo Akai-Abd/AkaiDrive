@@ -1,5 +1,5 @@
 import type { ProviderStatus } from '@akaidrive/shared';
-import { and, asc, eq, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { getDb, type Database } from '../db/index.js';
 import { storageAccounts, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
@@ -255,7 +255,8 @@ export async function refreshStaleAccountQuotas(
       const adapter = await createProviderAdapter(account);
       const quota = await adapter.getQuota();
 
-      await db
+      // Do not overwrite disconnected/disabled/syncing/auth_expired state changed mid-flight.
+      const [refreshedRow] = await db
         .update(storageAccounts)
         .set({
           quotaTotalBytes: quota.totalBytes,
@@ -266,7 +267,17 @@ export async function refreshStaleAccountQuotas(
           lastError: null,
           updatedAt: now,
         })
-        .where(eq(storageAccounts.id, account.id));
+        .where(
+          and(
+            eq(storageAccounts.id, account.id),
+            inArray(storageAccounts.status, ['connected', 'error']),
+          ),
+        )
+        .returning({ id: storageAccounts.id });
+
+      if (!refreshedRow) {
+        continue;
+      }
 
       refreshed += 1;
 

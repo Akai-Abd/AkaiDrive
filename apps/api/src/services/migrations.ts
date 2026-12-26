@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, lt, sql } from 'drizzle-orm';
 import { getDb, type Database } from '../db/index.js';
 import { files, migrationJobs, routingState, storageAccounts, uploads, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
@@ -13,6 +13,7 @@ import {
 
 export const MIGRATION_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB (64 × 256 KiB)
 const D1_IN_ARRAY_CHUNK_SIZE = 50;
+const STALE_VERIFYING_LEASE_MS = 5 * 60 * 1000; // Reclaim crashed 'verifying' steps after 5 minutes
 
 const ACTIVE_MIGRATION_STATUSES = ['queued', 'copying', 'verifying'] as const;
 const EVACUATABLE_FILE_STATUSES = ['active', 'trashed', 'conflict'] as const;
@@ -122,23 +123,46 @@ async function loadReservedBytesByAccount(
   if (accountIds.length === 0) return map;
 
   const now = new Date();
-  const uploadRows = await db
-    .select({
-      storageAccountId: uploads.storageAccountId,
-      totalReserved: sql<number>`coalesce(sum(${uploads.reservedBytes}), 0)`,
-    })
-    .from(uploads)
-    .where(
-      and(
-        inArray(uploads.storageAccountId, accountIds),
-        inArray(uploads.status, ['queued', 'preparing', 'uploading', 'processing']),
-        gt(uploads.expiresAt, now),
-      ),
-    )
-    .groupBy(uploads.storageAccountId);
+  for (const idChunk of chunkArray(accountIds)) {
+    const uploadRows = await db
+      .select({
+        storageAccountId: uploads.storageAccountId,
+        totalReserved: sql<number>`coalesce(sum(${uploads.reservedBytes}), 0)`,
+      })
+      .from(uploads)
+      .where(
+        and(
+          inArray(uploads.storageAccountId, idChunk),
+          inArray(uploads.status, ['queued', 'preparing', 'uploading', 'processing']),
+          gt(uploads.expiresAt, now),
+        ),
+      )
+      .groupBy(uploads.storageAccountId);
 
-  for (const row of uploadRows) {
-    map.set(row.storageAccountId, Number(row.totalReserved ?? 0));
+    for (const row of uploadRows) {
+      map.set(row.storageAccountId, (map.get(row.storageAccountId) ?? 0) + Number(row.totalReserved ?? 0));
+    }
+
+    const migrationRows = await db
+      .select({
+        destinationAccountId: migrationJobs.destinationAccountId,
+        totalReserved: sql<number>`coalesce(sum(max(0, ${migrationJobs.totalBytes} - ${migrationJobs.bytesCopied})), 0)`,
+      })
+      .from(migrationJobs)
+      .where(
+        and(
+          inArray(migrationJobs.destinationAccountId, idChunk),
+          inArray(migrationJobs.status, [...ACTIVE_MIGRATION_STATUSES]),
+        ),
+      )
+      .groupBy(migrationJobs.destinationAccountId);
+
+    for (const row of migrationRows) {
+      map.set(
+        row.destinationAccountId,
+        (map.get(row.destinationAccountId) ?? 0) + Number(row.totalReserved ?? 0),
+      );
+    }
   }
 
   return map;
@@ -267,6 +291,7 @@ export async function enqueueFileMigrations(
   }));
 
   let lastRoundRobinAccountId = rrRow?.lastRoundRobinAccountId ?? null;
+  const initialRoundRobinAccountId = lastRoundRobinAccountId;
   const now = new Date();
   const deleteSourceAfterVerify = input.deleteSourceAfterVerify ?? true;
 
@@ -329,11 +354,36 @@ export async function enqueueFileMigrations(
 
   // Insert one row per statement inside db.batch to stay well below D1's 100 bind-parameter limit.
   const insertOps = rowsToInsert.map((row) => db.insert(migrationJobs).values(row).returning());
+  if (
+    !input.destinationAccountId &&
+    policy === 'round_robin' &&
+    lastRoundRobinAccountId &&
+    lastRoundRobinAccountId !== initialRoundRobinAccountId
+  ) {
+    insertOps.push(
+      db
+        .insert(routingState)
+        .values({
+          userId: input.userId,
+          lastRoundRobinAccountId,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: routingState.userId,
+          set: {
+            lastRoundRobinAccountId,
+            updatedAt: now,
+          },
+        }) as unknown as typeof insertOps[0],
+    );
+  }
   const batchResults = await db.batch(
     insertOps as [typeof insertOps[0], ...typeof insertOps],
   );
 
-  return batchResults.flatMap((res) => (Array.isArray(res) ? res : []));
+  // Exclude the optional routingState upsert result from returned migration job rows.
+  const jobResults = batchResults.slice(0, rowsToInsert.length);
+  return jobResults.flatMap((res) => (Array.isArray(res) ? res : []));
 }
 
 export async function stepMigrationJob(
@@ -355,7 +405,9 @@ export async function stepMigrationJob(
     return job;
   }
 
-  if (job.status === 'verifying') {
+  const claimNow = new Date();
+  const staleLeaseCutoff = new Date(claimNow.getTime() - STALE_VERIFYING_LEASE_MS);
+  if (job.status === 'verifying' && job.updatedAt >= staleLeaseCutoff) {
     throw new MigrationError(
       409,
       'MIGRATION_CONFLICT',
@@ -363,8 +415,11 @@ export async function stepMigrationJob(
     );
   }
 
-  // Atomically transition queued|copying -> verifying to prevent concurrent steps from double-copying.
-  const claimNow = new Date();
+  // Atomically claim queued|copying (or reclaim a stale crashed verifying lease) without OR-scans.
+  const statusClaimClause =
+    job.status === 'verifying'
+      ? and(eq(migrationJobs.status, 'verifying'), lt(migrationJobs.updatedAt, staleLeaseCutoff))
+      : inArray(migrationJobs.status, ['queued', 'copying']);
   const [claimed] = await db
     .update(migrationJobs)
     .set({ status: 'verifying', updatedAt: claimNow })
@@ -373,7 +428,7 @@ export async function stepMigrationJob(
         eq(migrationJobs.id, job.id),
         eq(migrationJobs.userId, userId),
         eq(migrationJobs.bytesCopied, job.bytesCopied),
-        inArray(migrationJobs.status, ['queued', 'copying']),
+        statusClaimClause,
       ),
     )
     .returning();
@@ -705,7 +760,9 @@ export async function cancelMigrationJob(
     return;
   }
 
-  if (job.status === 'verifying') {
+  const now = new Date();
+  const staleLeaseCutoff = new Date(now.getTime() - STALE_VERIFYING_LEASE_MS);
+  if (job.status === 'verifying' && job.updatedAt >= staleLeaseCutoff) {
     throw new MigrationError(
       409,
       'MIGRATION_CONFLICT',
@@ -713,7 +770,10 @@ export async function cancelMigrationJob(
     );
   }
 
-  const now = new Date();
+  const cancelStatusClause =
+    job.status === 'verifying'
+      ? and(eq(migrationJobs.status, 'verifying'), lt(migrationJobs.updatedAt, staleLeaseCutoff))
+      : inArray(migrationJobs.status, ['queued', 'copying']);
   const [cancelled] = await db
     .update(migrationJobs)
     .set({ status: 'cancelled', updatedAt: now, finishedAt: now })
@@ -721,7 +781,7 @@ export async function cancelMigrationJob(
       and(
         eq(migrationJobs.id, job.id),
         eq(migrationJobs.userId, userId),
-        inArray(migrationJobs.status, ['queued', 'copying']),
+        cancelStatusClause,
       ),
     )
     .returning();

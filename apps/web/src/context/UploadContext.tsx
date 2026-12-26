@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { UploadStatus } from '@akaidrive/shared';
 import { apiRequest } from '../lib/api';
 import { uploadFileInChunks } from '../lib/chunk-uploader';
@@ -35,6 +35,8 @@ const UploadContext = createContext<UploadContextValue | null>(null);
 export function UploadProvider({ children }: { children: React.ReactNode }) {
   const { toast } = useToast();
   const [tasks, setTasks] = useState<UploadTask[]>([]);
+  const tasksRef = useRef<UploadTask[]>([]);
+  tasksRef.current = tasks;
   const abortMap = useRef(new Map<string, AbortController>());
   const uploadIdMap = useRef(new Map<string, string>());
   const cancelledRef = useRef(new Set<string>());
@@ -118,6 +120,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         });
 
         uploadIdMap.current.delete(task.localId);
+        if (cancelledRef.current.has(task.localId)) {
+          doneCallbacks.current.delete(task.localId);
+          updateTask(task.localId, { status: 'cancelled', etaSeconds: null });
+          return;
+        }
         updateTask(task.localId, {
           uploadId: result.uploadId,
           status: 'completed',
@@ -150,7 +157,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     ) => {
       const arr = Array.from(fileList);
       const newTasks: UploadTask[] = arr.map((file) => {
-        const localId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const localId = crypto.randomUUID();
         if (options?.onDone) {
           doneCallbacks.current.set(localId, options.onDone);
         }
@@ -180,8 +187,14 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       doneCallbacks.current.delete(localId);
       pendingQueueRef.current = pendingQueueRef.current.filter((t) => t.localId !== localId);
       const controller = abortMap.current.get(localId);
-      if (controller) controller.abort();
-      const target = tasks.find((t) => t.localId === localId);
+      if (controller) {
+        // chunk-uploader handles POST cancelUrl when aborted; avoid double-POSTing cancel.
+        controller.abort();
+        uploadIdMap.current.delete(localId);
+        updateTask(localId, { status: 'cancelled', etaSeconds: null });
+        return;
+      }
+      const target = tasksRef.current.find((t) => t.localId === localId);
       const uploadId = uploadIdMap.current.get(localId) ?? target?.uploadId;
       uploadIdMap.current.delete(localId);
       if (uploadId) {
@@ -189,14 +202,14 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
           () => undefined,
         );
       }
-      updateTask(localId, { status: 'cancelled' });
+      updateTask(localId, { status: 'cancelled', etaSeconds: null });
     },
-    [tasks, updateTask],
+    [updateTask],
   );
 
   const retryTask = useCallback(
     (localId: string) => {
-      const target = tasks.find((t) => t.localId === localId);
+      const target = tasksRef.current.find((t) => t.localId === localId);
       if (!target) return;
       cancelledRef.current.delete(localId);
       const previousUploadId = uploadIdMap.current.get(localId) ?? target.uploadId;
@@ -207,6 +220,9 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         uploadId: undefined,
         destinationName: undefined,
         idempotencyKey: nextKey,
+        uploadedBytes: 0,
+        speedBps: 0,
+        etaSeconds: null,
         status: 'queued' as const,
         error: undefined,
       };
@@ -214,6 +230,9 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         uploadId: undefined,
         destinationName: undefined,
         idempotencyKey: nextKey,
+        uploadedBytes: 0,
+        speedBps: 0,
+        etaSeconds: null,
         status: 'queued',
         error: undefined,
       });
@@ -230,7 +249,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         pumpQueue();
       }
     },
-    [tasks, pumpQueue, updateTask],
+    [pumpQueue, updateTask],
   );
 
   const dismissCompleted = useCallback(() => {
@@ -239,13 +258,29 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
-  return (
-    <UploadContext.Provider
-      value={{ tasks, enqueueFiles, cancelTask, retryTask, dismissCompleted }}
-    >
-      {children}
-    </UploadContext.Provider>
+  useEffect(() => {
+    const hasActive = tasks.some(
+      (t) =>
+        t.status === 'queued' ||
+        t.status === 'preparing' ||
+        t.status === 'uploading' ||
+        t.status === 'processing',
+    );
+    if (!hasActive) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [tasks]);
+
+  const contextValue = useMemo(
+    () => ({ tasks, enqueueFiles, cancelTask, retryTask, dismissCompleted }),
+    [tasks, enqueueFiles, cancelTask, retryTask, dismissCompleted],
   );
+
+  return <UploadContext.Provider value={contextValue}>{children}</UploadContext.Provider>;
 }
 
 export function useUploads() {

@@ -175,6 +175,9 @@ export function Layout() {
 
       {/* Floating Glassmorphic Sidebar */}
       <aside
+        role={sidebarOpen ? 'dialog' : undefined}
+        aria-modal={sidebarOpen ? true : undefined}
+        aria-label={sidebarOpen ? 'Navigation menu' : undefined}
         className={`fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] h-dvh px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:py-3 flex flex-col transition-transform duration-300 lg:sticky lg:top-0 lg:w-64 lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0 visible' : '-translate-x-full invisible lg:visible'
         }`}
@@ -338,6 +341,8 @@ export function Layout() {
       {/* Bottom-Right Floating Glass Upload Dock */}
       {tasks.length > 0 && (
         <motion.div
+          role="region"
+          aria-label="Uploads"
           initial={{ opacity: 0, y: 20, scale: 0.96 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-3 right-3 sm:left-auto sm:right-4 sm:bottom-[max(1rem,env(safe-area-inset-bottom))] z-[25] sm:w-96 rounded-2xl glass-panel overflow-hidden shadow-2xl"
@@ -424,11 +429,26 @@ export function Layout() {
                       {t.status === 'uploading' && t.speedBps > 0 && (
                         <span className="shrink-0 tabular-nums">
                           {formatBytes(t.speedBps)}/s
-                          {t.etaSeconds !== null ? ` · ${t.etaSeconds}s` : ''}
+                          {t.etaSeconds !== null
+                            ? ` · ${
+                                t.etaSeconds >= 3600
+                                  ? `${Math.floor(t.etaSeconds / 3600)}h ${Math.floor((t.etaSeconds % 3600) / 60)}m`
+                                  : t.etaSeconds >= 60
+                                    ? `${Math.floor(t.etaSeconds / 60)}m ${t.etaSeconds % 60}s`
+                                    : `${t.etaSeconds}s`
+                              }`
+                            : ''}
                         </span>
                       )}
                     </div>
-                    <div className="h-2 w-full rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden">
+                    <div
+                      role="progressbar"
+                      aria-label={`Upload progress for ${t.file.name}`}
+                      aria-valuenow={pct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="h-2 w-full rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden"
+                    >
                       <div
                         className={`relative h-full transition-all duration-200 rounded-full ${
                           t.status === 'failed'

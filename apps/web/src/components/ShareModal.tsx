@@ -480,6 +480,7 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
                     <input
                       id={passwordId}
                       type="password"
+                      autoComplete="new-password"
                       minLength={8}
                       placeholder="Min 8 characters"
                       value={password}

@@ -319,6 +319,7 @@ describe('Conditional routing rules & scheduled sync', () => {
     mockState.selectQueue = [
       [accA, accB], // storageAccounts
       [], // reservedBytes
+      [], // migrationJobs reservedBytes
       [], // routingState
       [makeRule({ id: RULE_1_ID, targetAccountId: ACC_B_ID, policyOverride: null })], // routingRules
       [{ totalReserved: 1_000 }], // post-insert reservation check
@@ -341,6 +342,7 @@ describe('Conditional routing rules & scheduled sync', () => {
         accB,
       ],
       [],
+      [], // migrationJobs reservedBytes
       [],
       [makeRule({ id: RULE_1_ID, targetAccountId: ACC_A_ID, policyOverride: null })],
       [{ totalReserved: 1_000 }],
@@ -363,6 +365,7 @@ describe('Conditional routing rules & scheduled sync', () => {
         makeAccount({ id: ACC_B_ID, displayName: 'Drive B', quotaAvailableBytes: 6_000, priority: 5 }),
       ],
       [],
+      [], // migrationJobs reservedBytes
       [],
       [makeRule({ id: RULE_1_ID, targetAccountId: ACC_A_ID, policyOverride: 'priority' })],
       [{ totalReserved: 1_000 }],
@@ -383,6 +386,7 @@ describe('Conditional routing rules & scheduled sync', () => {
     mockState.selectQueue = [
       [accA, accB],
       [],
+      [], // migrationJobs reservedBytes
       [],
       [{ totalReserved: 1_000 }],
     ];
@@ -408,6 +412,7 @@ describe('Conditional routing rules & scheduled sync', () => {
     mockState.selectQueue = [
       [accA, accB], // storageAccounts
       [], // reservedBytes
+      [], // migrationJobs reservedBytes
       [], // routingState
       [makeRule({ id: RULE_1_ID, matchFolderId: FOLDER_ROOT_ID, targetAccountId: ACC_B_ID })], // routingRules
       [
@@ -438,6 +443,7 @@ describe('Conditional routing rules & scheduled sync', () => {
     mockState.selectQueue = [
       [accA, accB], // storageAccounts
       [], // reservedBytes
+      [], // migrationJobs reservedBytes
       [], // routingState
       [makeRule({ id: RULE_1_ID, targetAccountId: ACC_A_ID, policyOverride: null })], // routingRules
       [{ totalReserved: 1_500 }], // accA oversubscribed!

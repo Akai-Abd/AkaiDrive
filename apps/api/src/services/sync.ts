@@ -334,7 +334,7 @@ export async function syncStorageAccount(
 
     const now = new Date();
     const quota = await adapter.getQuota();
-    await db
+    const [updatedAccount] = await db
       .update(storageAccounts)
       .set({
         status: account.isEnabled ? 'connected' : 'disabled',
@@ -347,7 +347,27 @@ export async function syncStorageAccount(
         quotaUpdatedAt: now,
         updatedAt: now,
       })
-      .where(eq(storageAccounts.id, account.id));
+      .where(
+        and(
+          eq(storageAccounts.id, account.id),
+          eq(storageAccounts.status, 'syncing'),
+        ),
+      )
+      .returning({ id: storageAccounts.id });
+    if (!updatedAccount) {
+      await db
+        .update(storageAccounts)
+        .set({
+          syncCursor: nextCursor,
+          lastSyncedAt: now,
+          quotaTotalBytes: quota.totalBytes,
+          quotaUsedBytes: quota.usedBytes,
+          quotaAvailableBytes: quota.availableBytes,
+          quotaUpdatedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(storageAccounts.id, account.id));
+    }
 
     const [finishedJob] = await db
       .update(syncJobs)
@@ -445,8 +465,11 @@ export async function resolveConflict(
     const [updated] = await db
       .update(files)
       .set({ status: 'active', conflictDataJson: null, updatedAt: new Date() })
-      .where(eq(files.id, file.id))
+      .where(and(eq(files.id, file.id), eq(files.userId, userId), eq(files.status, 'conflict')))
       .returning();
+    if (!updated) {
+      throw new Error('Conflict is already being resolved');
+    }
     return updated;
   }
 
@@ -467,8 +490,11 @@ export async function resolveConflict(
         conflictDataJson: null,
         updatedAt: new Date(),
       })
-      .where(eq(files.id, file.id))
+      .where(and(eq(files.id, file.id), eq(files.userId, userId), eq(files.status, 'conflict')))
       .returning();
+    if (!updated) {
+      throw new Error('Conflict is already being resolved');
+    }
     return updated;
   }
 

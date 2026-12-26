@@ -18,6 +18,7 @@ import { isInlinePreviewable } from '@akaidrive/shared';
 import { getDb, type Database } from '../db/index.js';
 import { apiKeys, files, folders, storageAccounts } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
+import { rateLimit } from '../lib/rate-limit.js';
 import { isValidUuid, escapeIlike, getFileExtension } from '../lib/validation.js';
 import {
   MAX_ZIP_FILES,
@@ -58,12 +59,19 @@ async function fetchAccountMap(accountIds: string[], db: Database) {
   return map;
 }
 
+function serializeFileRow(row: typeof files.$inferSelect) {
+  const { providerFileId: _providerFileId, providerEtag: _providerEtag, checksum: _checksum, ...safe } = row;
+  return safe;
+}
+
 async function setFilesTrashedOnProvider(
-  fileRows: Array<Pick<typeof files.$inferSelect, 'storageAccountId' | 'providerFileId'>>,
+  fileRows: Array<Pick<typeof files.$inferSelect, 'id' | 'storageAccountId' | 'providerFileId'>>,
   trashed: boolean,
   db: Database,
-): Promise<void> {
-  if (fileRows.length === 0) return;
+): Promise<{ succeededIds: Set<string>; failedIds: Set<string> }> {
+  const succeededIds = new Set<string>();
+  const failedIds = new Set<string>();
+  if (fileRows.length === 0) return { succeededIds, failedIds };
   const accountMap = await fetchAccountMap(
     fileRows.map((f) => f.storageAccountId),
     db,
@@ -73,12 +81,25 @@ async function setFilesTrashedOnProvider(
     await Promise.all(
       batch.map(async (f) => {
         const account = accountMap.get(f.storageAccountId);
-        if (!account || account.status === 'disconnected') return;
-        const adapter = await createProviderAdapter(account);
-        await adapter.setTrashed?.(f.providerFileId, trashed);
+        if (!account || account.status === 'disconnected') {
+          succeededIds.add(f.id);
+          return;
+        }
+        try {
+          const adapter = await createProviderAdapter(account);
+          await adapter.setTrashed?.(f.providerFileId, trashed);
+          succeededIds.add(f.id);
+        } catch (err) {
+          failedIds.add(f.id);
+          console.error(
+            `Failed to set trashed=${trashed} on provider for file ${f.id}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
       }),
     );
   }
+  return { succeededIds, failedIds };
 }
 
 async function restoreSingleFile(
@@ -341,7 +362,10 @@ export function registerFileRoutes(app: AppHono): void {
     return c.json({ success: true, data: { pathToFolderId } });
   });
 
-  app.get('/api/folders/:id/download', async (c) => {
+  app.get(
+    '/api/folders/:id/download',
+    rateLimit({ bucket: 'zip-download', maxRequests: 30, windowSeconds: 300 }),
+    async (c) => {
     const id = c.req.param('id');
     if (!isValidUuid(id)) {
       return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid folder ID' } }, 400);
@@ -528,7 +552,7 @@ export function registerFileRoutes(app: AppHono): void {
         .where(and(inArray(files.folderId, folderBatch), eq(files.userId, userId), eq(files.status, 'active')));
       activeInFolders.push(...batchRows);
     }
-    await setFilesTrashedOnProvider(activeInFolders, true, db);
+    const { succeededIds: trashedIds } = await setFilesTrashedOnProvider(activeInFolders, true, db);
 
     const retentionDays = await getRecycleRetentionDays(db);
     const now = new Date();
@@ -556,7 +580,8 @@ export function registerFileRoutes(app: AppHono): void {
           .where(and(inArray(files.folderId, folderBatch), ne(files.userId, userId))),
       );
     }
-    for (const fileBatch of chunkIds(activeInFolders.map((f) => f.id))) {
+    const filesToTrashInDb = activeInFolders.filter((f) => trashedIds.has(f.id)).map((f) => f.id);
+    for (const fileBatch of chunkIds(filesToTrashInDb)) {
       batchUpdates.push(
         db
           .update(files)
@@ -570,8 +595,9 @@ export function registerFileRoutes(app: AppHono): void {
           .where(inArray(files.id, fileBatch)),
       );
     }
-    if (batchUpdates.length > 0) {
-      await db.batch(batchUpdates as [typeof batchUpdates[0], ...typeof batchUpdates]);
+    for (let i = 0; i < batchUpdates.length; i += 40) {
+      const slice = batchUpdates.slice(i, i + 40);
+      await db.batch(slice as [typeof slice[0], ...typeof slice]);
     }
 
     return c.json({ success: true, data: { deletedFolderIds: folderIds } });
@@ -728,12 +754,19 @@ export function registerFileRoutes(app: AppHono): void {
     });
   });
 
-  app.get('/api/files/duplicates', async (c) => {
-    const result = await findDuplicateGroups(c.get('authUser')!.id, getDb());
-    return c.json({ success: true, data: result });
-  });
+  app.get(
+    '/api/files/duplicates',
+    rateLimit({ bucket: 'duplicates-scan', maxRequests: 30, windowSeconds: 60 }),
+    async (c) => {
+      const result = await findDuplicateGroups(c.get('authUser')!.id, getDb());
+      return c.json({ success: true, data: result });
+    },
+  );
 
-  app.post('/api/files/check-duplicate', async (c) => {
+  app.post(
+    '/api/files/check-duplicate',
+    rateLimit({ bucket: 'duplicates-check', maxRequests: 60, windowSeconds: 60 }),
+    async (c) => {
     const schema = z.object({
       checksum: z.string().trim().max(128).nullable().optional(),
       name: z.string().trim().max(255).nullable().optional(),
@@ -757,7 +790,10 @@ export function registerFileRoutes(app: AppHono): void {
     return c.json({ success: true, data: { matches } });
   });
 
-  app.post('/api/files/download-zip', async (c) => {
+  app.post(
+    '/api/files/download-zip',
+    rateLimit({ bucket: 'zip-download', maxRequests: 30, windowSeconds: 300 }),
+    async (c) => {
     const schema = z.object({
       fileIds: z.array(z.string().uuid()).min(1).max(1000),
     });
@@ -955,7 +991,7 @@ export function registerFileRoutes(app: AppHono): void {
       });
     }
 
-    return c.json({ success: true, data: updated });
+    return c.json({ success: true, data: updated ? serializeFileRow(updated) : null });
   });
 
   app.post('/api/files/bulk', async (c) => {
@@ -1023,10 +1059,11 @@ export function registerFileRoutes(app: AppHono): void {
     }
 
     if (parsed.data.action === 'delete') {
-      await setFilesTrashedOnProvider(owned, true, db);
+      const { succeededIds, failedIds } = await setFilesTrashedOnProvider(owned, true, db);
       const retentionDays = await getRecycleRetentionDays(db);
       const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
-      const trashStmts = chunkIds(ownedIds).map((idBatch) =>
+      const trashIds = ownedIds.filter((id) => succeededIds.has(id));
+      const trashStmts = chunkIds(trashIds).map((idBatch) =>
         db
           .update(files)
           .set({
@@ -1041,7 +1078,13 @@ export function registerFileRoutes(app: AppHono): void {
       if (trashStmts.length > 0) {
         await db.batch(trashStmts as [typeof trashStmts[0], ...typeof trashStmts]);
       }
-      return c.json({ success: true, data: { affected: ownedIds.length } });
+      if (trashIds.length === 0 && failedIds.size > 0) {
+        return c.json(
+          { success: false, error: { code: 'PROVIDER_UNAVAILABLE', message: 'Failed to trash files on storage provider' } },
+          502,
+        );
+      }
+      return c.json({ success: true, data: { affected: trashIds.length, failed: failedIds.size } });
     }
 
     if (parsed.data.action === 'restore') {
@@ -1085,20 +1128,25 @@ export function registerFileRoutes(app: AppHono): void {
     }
     if (deletedFiles.length > 0) {
       const deletedIds = deletedFiles.map((f) => f.id);
-      const deleteStmts = chunkIds(deletedIds).map((idBatch) =>
-        db.delete(files).where(inArray(files.id, idBatch)),
-      );
-      if (deleteStmts.length > 0) {
-        await db.batch(deleteStmts as [typeof deleteStmts[0], ...typeof deleteStmts]);
+      const actuallyDeletedIds = new Set<string>();
+      for (const idBatch of chunkIds(deletedIds)) {
+        const rows = await db
+          .delete(files)
+          .where(inArray(files.id, idBatch))
+          .returning({ id: files.id });
+        for (const row of rows) actuallyDeletedIds.add(row.id);
       }
-      await refundAccountQuotas(db, refundCandidates);
+      const verifiedRefunds = refundCandidates.filter((f) => actuallyDeletedIds.has(f.id));
+      if (verifiedRefunds.length > 0) {
+        await refundAccountQuotas(db, verifiedRefunds);
+      }
       await recordActivity({
         userId,
         action: 'file.permanent_deleted',
         resourceType: 'file',
         status: 'success',
         ip: getClientIp(c),
-        metadata: { count: deletedIds.length },
+        metadata: { count: actuallyDeletedIds.size },
       });
     }
     if (deletedFiles.length === 0 && owned.length > 0) {
@@ -1160,7 +1208,7 @@ export function registerFileRoutes(app: AppHono): void {
       metadata: { name: existing.name },
     });
 
-    return c.json({ success: true, data: updated });
+    return c.json({ success: true, data: updated ? serializeFileRow(updated) : null });
   });
 
   app.post('/api/files/:id/restore', async (c) => {
@@ -1199,7 +1247,7 @@ export function registerFileRoutes(app: AppHono): void {
       metadata: { name: existing.name },
     });
 
-    return c.json({ success: true, data: restored });
+    return c.json({ success: true, data: serializeFileRow(restored) });
   });
 
   app.delete('/api/files/:id/permanent', async (c) => {
@@ -1245,8 +1293,11 @@ export function registerFileRoutes(app: AppHono): void {
       }
     }
 
-    await db.delete(files).where(eq(files.id, id));
-    if (existing.status !== 'missing') {
+    const deletedRows = await db
+      .delete(files)
+      .where(eq(files.id, id))
+      .returning({ id: files.id });
+    if (deletedRows.length > 0 && existing.status !== 'missing') {
       await refundAccountQuotas(db, [existing]);
     }
 
@@ -1278,7 +1329,7 @@ export function registerFileRoutes(app: AppHono): void {
 
     try {
       const updated = await resolveConflict(id, c.get('authUser')!.id, parsed.data.resolution);
-      return c.json({ success: true, data: updated });
+      return c.json({ success: true, data: updated ? serializeFileRow(updated) : null });
     } catch (err) {
       return c.json(
         { success: false, error: { code: 'CONFLICT_ERROR', message: err instanceof Error ? err.message : 'Failed' } },
@@ -1325,16 +1376,23 @@ export function registerFileRoutes(app: AppHono): void {
     try {
       result = await adapter.download(file.providerFileId, rangeHeader, c.req.raw.signal);
     } catch (err) {
-      const status = (err as { statusCode?: number }).statusCode ?? 502;
+      const rawStatus = (err as { statusCode?: number }).statusCode;
+      const status = rawStatus === 404 ? 404 : rawStatus === 416 ? 416 : 502;
+      const code =
+        status === 404
+          ? 'NOT_FOUND'
+          : status === 416
+            ? 'RANGE_NOT_SATISFIABLE'
+            : 'PROVIDER_UNAVAILABLE';
       return c.json(
         {
           success: false,
           error: {
-            code: status === 404 ? 'NOT_FOUND' : 'PROVIDER_UNAVAILABLE',
+            code,
             message: err instanceof Error ? err.message : 'Failed to fetch file from Google Drive',
           },
         },
-        status as 404 | 502,
+        status,
       );
     }
 

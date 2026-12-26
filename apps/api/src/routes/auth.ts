@@ -3,7 +3,7 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import { getEnv } from '../config/env.js';
 import { ensureOldestAdmin, getDb } from '../db/index.js';
-import { passwordResetTokens, sessions, storageAccounts, users } from '../db/schema.js';
+import { apiKeys, passwordResetTokens, sessions, storageAccounts, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
 import {
   decryptSecret,
@@ -11,6 +11,7 @@ import {
   generateSecureToken,
   hashPassword,
   sha256Hex,
+  timingSafeEqualBytes,
   verifyPassword,
 } from '../lib/crypto.js';
 import { notifyAdmins, sendMail } from '../lib/mailer.js';
@@ -117,17 +118,29 @@ export function registerAuthRoutes(app: AppHono): void {
     const passwordHash = await hashPassword(password);
     const verifyToken = verificationRequired ? generateSecureToken(24) : null;
 
-    const [created] = await db
-      .insert(users)
-      .values({
-        name,
-        email,
-        passwordHash,
-        role: 'user',
-        emailVerifiedAt: verificationRequired ? null : new Date(),
-        emailVerifyTokenHash: verifyToken ? await sha256Hex(verifyToken) : null,
-      })
-      .returning();
+    let created: typeof users.$inferSelect;
+    try {
+      [created] = await db
+        .insert(users)
+        .values({
+          name,
+          email,
+          passwordHash,
+          role: 'user',
+          emailVerifiedAt: verificationRequired ? null : new Date(),
+          emailVerifyTokenHash: verifyToken ? await sha256Hex(verifyToken) : null,
+        })
+        .returning();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/UNIQUE constraint|duplicate key/i.test(msg)) {
+        return c.json(
+          { success: false, error: { code: 'CONFLICT', message: 'An account with this email already exists' } },
+          409,
+        );
+      }
+      throw err;
+    }
 
     await ensureOldestAdmin(db);
     const [freshUser] = await db.select().from(users).where(eq(users.id, created.id)).limit(1);
@@ -400,6 +413,10 @@ export function registerAuthRoutes(app: AppHono): void {
             ? and(eq(sessions.userId, user.id), ne(sessions.tokenHash, currentTokenHash))
             : eq(sessions.userId, user.id),
         ),
+      db
+        .update(apiKeys)
+        .set({ revokedAt: now })
+        .where(and(eq(apiKeys.userId, user.id), isNull(apiKeys.revokedAt))),
     ]);
 
     return c.json({ success: true, data: { updated: true } });
@@ -534,16 +551,36 @@ export function registerAuthRoutes(app: AppHono): void {
 
     const newHash = await hashPassword(parsed.data.password);
     const now = new Date();
+    // Atomically claim the reset token so concurrent submissions cannot both succeed.
+    const [claimedToken] = await db
+      .update(passwordResetTokens)
+      .set({ usedAt: now })
+      .where(and(eq(passwordResetTokens.id, record.id), isNull(passwordResetTokens.usedAt)))
+      .returning({ id: passwordResetTokens.id });
+
+    if (!claimedToken) {
+      return c.json(
+        { success: false, error: { code: 'INVALID_TOKEN', message: 'Reset token is invalid or expired' } },
+        400,
+      );
+    }
+
     await db.batch([
       db.update(users).set({ passwordHash: newHash, updatedAt: now }).where(eq(users.id, record.userId)),
-      db.update(passwordResetTokens).set({ usedAt: now }).where(eq(passwordResetTokens.id, record.id)),
       db.delete(sessions).where(eq(sessions.userId, record.userId)),
+      db
+        .update(apiKeys)
+        .set({ revokedAt: now })
+        .where(and(eq(apiKeys.userId, record.userId), isNull(apiKeys.revokedAt))),
     ]);
 
     return c.json({ success: true, data: { reset: true } });
   });
 
-  app.get('/api/auth/google/start', async (c) => {
+  app.get(
+    '/api/auth/google/start',
+    rateLimit({ bucket: 'auth-oauth', maxRequests: 30, windowSeconds: 300 }),
+    async (c) => {
     const env = getEnv();
     const mode = c.req.query('mode') === 'connect_drive' ? 'connect_drive' : 'login';
     const includeDriveScope = mode === 'connect_drive' || c.req.query('includeDrive') === 'true';
@@ -600,7 +637,10 @@ export function registerAuthRoutes(app: AppHono): void {
     return c.redirect(url);
   });
 
-  app.get('/api/auth/google/callback', async (c) => {
+  app.get(
+    '/api/auth/google/callback',
+    rateLimit({ bucket: 'auth-oauth', maxRequests: 30, windowSeconds: 300 }),
+    async (c) => {
     const env = getEnv();
     const code = c.req.query('code');
     const state = c.req.query('state');
@@ -622,7 +662,15 @@ export function registerAuthRoutes(app: AppHono): void {
       parsedState = JSON.parse(await decryptSecret(state, env.ENCRYPTION_KEY));
       const cookieNonce = getCookie(c, OAUTH_STATE_COOKIE);
       deleteCookie(c, OAUTH_STATE_COOKIE, { path: '/' });
-      if (!cookieNonce || cookieNonce !== parsedState.nonce || parsedState.exp < Date.now()) {
+      const textEncoder = new TextEncoder();
+      const nonceMatch =
+        typeof cookieNonce === 'string' &&
+        typeof parsedState.nonce === 'string' &&
+        timingSafeEqualBytes(
+          textEncoder.encode(cookieNonce),
+          textEncoder.encode(parsedState.nonce),
+        );
+      if (!nonceMatch || parsedState.exp < Date.now()) {
         throw new Error('Invalid OAuth state');
       }
     } catch {

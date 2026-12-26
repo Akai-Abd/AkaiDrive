@@ -1,7 +1,7 @@
 import { ALL_API_KEY_SCOPES, type ApiKeyScope } from '@akaidrive/shared';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
-import { scheduleBackground } from '../config/env.js';
+import { getEnv, scheduleBackground } from '../config/env.js';
 import { getDb } from '../db/index.js';
 import { apiKeys, files, folders, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
@@ -200,6 +200,24 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
         {
           success: false,
           error: { code: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message || 'Invalid OAuth settings' },
+        },
+        400,
+      );
+    }
+
+    const parsedRedirect = new URL(parsed.data.redirectUri);
+    const isLocalHttp =
+      getEnv().NODE_ENV !== 'production' &&
+      parsedRedirect.protocol === 'http:' &&
+      (parsedRedirect.hostname === 'localhost' || parsedRedirect.hostname === '127.0.0.1');
+    if (parsedRedirect.protocol !== 'https:' && !isLocalHttp) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Redirect URI must use HTTPS',
+          },
         },
         400,
       );

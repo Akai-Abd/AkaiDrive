@@ -26,7 +26,12 @@ function isBlockedIpv4(a: number, b: number, c: number, _d: number): boolean {
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay anycast
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
   if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
   return false;
 }
@@ -120,6 +125,20 @@ function isBlockedIpv6(rawIpv6: string): boolean {
     const d = g[7] & 0xff;
     return isBlockedIpv4(a, b, c, d);
   }
+  // 2002::/16 6to4 embeds an IPv4 address in groups 1 and 2
+  if (g[0] === 0x2002) {
+    const a = (g[1] >> 8) & 0xff;
+    const b = g[1] & 0xff;
+    const c = (g[2] >> 8) & 0xff;
+    const d = g[2] & 0xff;
+    return isBlockedIpv4(a, b, c, d);
+  }
+  // 2001::/32 Teredo tunneling
+  if (g[0] === 0x2001 && g[1] === 0x0000) return true;
+  // 2001:db8::/32 documentation prefix
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+  // 100::/64 discard-only prefix
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
   // fc00::/7 unique local (includes fd00::/8)
   if ((g[0] & 0xfe00) === 0xfc00) return true;
   // fe80::/10 link-local

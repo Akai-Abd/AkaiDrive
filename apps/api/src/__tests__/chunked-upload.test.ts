@@ -328,6 +328,7 @@ describe('PUT /api/uploads/:id/chunk', () => {
       ...mockState.uploadRow!,
       status: 'uploading',
       uploadedBytes: 256 * 1024,
+      expectedSizeBytes: 512 * 1024 + 100,
     };
     mockState.selectQueue.push([AUTH_ROW], [mockState.uploadRow!], [mockState.accountRow!]);
     const res = await app.request(`/api/uploads/${UPLOAD_ID}/chunk`, {

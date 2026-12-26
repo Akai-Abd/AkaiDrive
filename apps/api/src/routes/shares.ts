@@ -12,7 +12,7 @@ import {
   sha256Hex,
   verifyPassword,
 } from '../lib/crypto.js';
-import { isValidUuid } from '../lib/validation.js';
+import { isValidUuid, readBodyBounded } from '../lib/validation.js';
 import { buildZipResponseHeaders, createZipStoreStream } from '../lib/zip-stream.js';
 import { rateLimit } from '../lib/rate-limit.js';
 import { requireSession } from '../middleware/auth.js';
@@ -275,7 +275,11 @@ export function registerSharesRoutes(app: AppHono): void {
     const [updated] = await db
       .update(shares)
       .set({
-        ...(parsed.data.allowDownload !== undefined ? { allowDownload: parsed.data.allowDownload } : {}),
+        ...(parsed.data.allowDownload !== undefined
+          ? { allowDownload: existing.mode === 'upload' ? false : parsed.data.allowDownload }
+          : existing.mode === 'upload'
+            ? { allowDownload: false }
+            : {}),
         ...(parsed.data.isActive !== undefined ? { isActive: parsed.data.isActive } : {}),
         ...(parsed.data.expiresAt !== undefined
           ? { expiresAt: parsed.data.expiresAt ? new Date(parsed.data.expiresAt) : null }
@@ -356,7 +360,10 @@ export function registerSharesRoutes(app: AppHono): void {
     return c.json({ success: true, data: { revoked: true } });
   });
 
-  app.get('/api/public/shares/:token', async (c) => {
+  app.get(
+    '/api/public/shares/:token',
+    rateLimit({ bucket: 'share-view', maxRequests: 120, windowSeconds: 60 }),
+    async (c) => {
     const token = c.req.param('token');
     const folderId = c.req.query('folderId');
     if (folderId && !isValidUuid(folderId)) {
@@ -393,17 +400,20 @@ export function registerSharesRoutes(app: AppHono): void {
     }
 
     scheduleBackground(
-      Promise.all([
-        touchShareAccess(share.id, db),
-        recordActivity({
-          userId: share.ownerId,
-          action: 'share.accessed',
-          resourceType: 'share',
-          resourceId: share.id,
-          status: 'success',
-          ip: getClientIp(c),
-        }),
-      ]).then(() => undefined),
+      (folderId
+        ? touchShareAccess(share.id, db)
+        : Promise.all([
+            touchShareAccess(share.id, db),
+            recordActivity({
+              userId: share.ownerId,
+              action: 'share.accessed',
+              resourceType: 'share',
+              resourceId: share.id,
+              status: 'success',
+              ip: getClientIp(c),
+            }),
+          ])
+      ).then(() => undefined),
     );
 
     if (share.mode === 'upload') {
@@ -591,7 +601,10 @@ export function registerSharesRoutes(app: AppHono): void {
     return c.json({ success: true, data: { unlocked: true } });
   });
 
-  app.get('/api/public/shares/:token/content', async (c) => {
+  app.get(
+    '/api/public/shares/:token/content',
+    rateLimit({ bucket: 'share-content', maxRequests: 120, windowSeconds: 60 }),
+    async (c) => {
     const token = c.req.param('token');
     const fileId = c.req.query('fileId');
     const download = c.req.query('download');
@@ -699,16 +712,23 @@ export function registerSharesRoutes(app: AppHono): void {
       if (consumedDownload) {
         await refundShareDownload(share.id, db);
       }
-      const status = (err as { statusCode?: number }).statusCode ?? 502;
+      const rawStatus = (err as { statusCode?: number }).statusCode;
+      const status = rawStatus === 404 ? 404 : rawStatus === 416 ? 416 : 502;
+      const code =
+        status === 404
+          ? 'NOT_FOUND'
+          : status === 416
+            ? 'RANGE_NOT_SATISFIABLE'
+            : 'PROVIDER_UNAVAILABLE';
       return c.json(
         {
           success: false,
           error: {
-            code: status === 404 ? 'NOT_FOUND' : 'PROVIDER_UNAVAILABLE',
+            code,
             message: err instanceof Error ? err.message : 'Failed to fetch shared file',
           },
         },
-        status as 404 | 502,
+        status,
       );
     }
 
@@ -940,6 +960,9 @@ export function registerSharesRoutes(app: AppHono): void {
             folderId: uploads.folderId,
             storageAccountId: uploads.storageAccountId,
             status: uploads.status,
+            fileName: uploads.fileName,
+            expectedSizeBytes: uploads.expectedSizeBytes,
+            expiresAt: uploads.expiresAt,
           })
           .from(uploads)
           .where(
@@ -954,8 +977,26 @@ export function registerSharesRoutes(app: AppHono): void {
           existingUpload &&
           existingUpload.folderId === share.folderId &&
           existingUpload.status !== 'failed' &&
-          existingUpload.status !== 'cancelled'
+          existingUpload.status !== 'cancelled' &&
+          (!existingUpload.expiresAt || existingUpload.expiresAt > new Date())
         ) {
+          if (
+            (existingUpload.fileName !== undefined &&
+              existingUpload.fileName !== parsed.data.fileName) ||
+            (existingUpload.expectedSizeBytes !== undefined &&
+              existingUpload.expectedSizeBytes !== parsed.data.sizeBytes)
+          ) {
+            return c.json(
+              {
+                success: false,
+                error: {
+                  code: 'IDEMPOTENCY_CONFLICT',
+                  message: 'Idempotency key was already used for a different file upload',
+                },
+              },
+              409,
+            );
+          }
           return c.json(
             {
               success: true,
@@ -1113,6 +1154,25 @@ export function registerSharesRoutes(app: AppHono): void {
       );
     }
 
+    const [rootFolder] = await db
+      .select({ id: folders.id })
+      .from(folders)
+      .where(
+        and(
+          eq(folders.id, share.folderId),
+          eq(folders.userId, share.ownerId),
+          isNull(folders.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!rootFolder) {
+      return c.json(
+        { success: false, error: { code: 'NOT_FOUND', message: 'Upload folder is no longer available' } },
+        404,
+      );
+    }
+
     const [uploadRow] = await db
       .select({
         id: uploads.id,
@@ -1152,8 +1212,8 @@ export function registerSharesRoutes(app: AppHono): void {
       chunk = new Uint8Array(0);
       chunkLength = 0;
     } else {
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      if (buf.byteLength > MAX_CHUNK_REQUEST_BYTES) {
+      const buf = await readBodyBounded(c.req.raw.body, MAX_CHUNK_REQUEST_BYTES);
+      if (!buf) {
         return c.json(
           { success: false, error: { code: 'CHUNK_TOO_LARGE', message: `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes` } },
           413,
@@ -1342,7 +1402,7 @@ export function registerSharesRoutes(app: AppHono): void {
           eq(uploads.id, uploadId),
           eq(uploads.userId, share.ownerId),
           eq(uploads.folderId, share.folderId),
-          notInArray(uploads.status, ['completed', 'failed', 'cancelled']),
+          notInArray(uploads.status, ['processing', 'completed', 'failed', 'cancelled']),
         ),
       )
       .returning({
@@ -1354,7 +1414,7 @@ export function registerSharesRoutes(app: AppHono): void {
 
     if (!claimed) {
       const [existing] = await db
-        .select({ id: uploads.id })
+        .select({ id: uploads.id, status: uploads.status })
         .from(uploads)
         .where(
           and(
@@ -1366,6 +1426,18 @@ export function registerSharesRoutes(app: AppHono): void {
         .limit(1);
       if (!existing) {
         return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Upload session not found' } }, 404);
+      }
+      if (existing.status === 'processing') {
+        return c.json(
+          {
+            success: false,
+            error: {
+              code: 'UPLOAD_CONFLICT',
+              message: 'Cannot cancel upload while a chunk is actively processing',
+            },
+          },
+          409,
+        );
       }
       return c.json({ success: true, data: { cancelled: true } });
     }

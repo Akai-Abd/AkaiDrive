@@ -240,23 +240,38 @@ export function FilePreviewModal({
               </>
             )
           ) : kind === 'video' ? (
-            <video
-              src={contentUrl}
-              controls
-              autoPlay
-              playsInline
-              className="max-h-[75vh] w-full rounded-lg bg-black"
-            />
+            mediaError ? (
+              renderDownloadFallback(mediaError, true)
+            ) : (
+              <video
+                src={contentUrl}
+                controls
+                autoPlay
+                playsInline
+                onError={() => setMediaError('Unable to play this video in the browser.')}
+                className="max-h-[75vh] w-full rounded-lg bg-black"
+              />
+            )
           ) : kind === 'audio' ? (
-            <div className="w-full max-w-md p-6 rounded-2xl surface-card text-center space-y-4">
-              <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-500/15 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
-                <Music className="w-7 h-7" aria-hidden="true" />
+            mediaError ? (
+              renderDownloadFallback(mediaError, true)
+            ) : (
+              <div className="w-full max-w-md p-6 rounded-2xl surface-card text-center space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-500/15 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
+                  <Music className="w-7 h-7" aria-hidden="true" />
+                </div>
+                <div className="font-semibold text-sm truncate text-zinc-900 dark:text-zinc-100">
+                  {file.name}
+                </div>
+                <audio
+                  src={contentUrl}
+                  controls
+                  autoPlay
+                  onError={() => setMediaError('Unable to play this audio file in the browser.')}
+                  className="w-full"
+                />
               </div>
-              <div className="font-semibold text-sm truncate text-zinc-900 dark:text-zinc-100">
-                {file.name}
-              </div>
-              <audio src={contentUrl} controls autoPlay className="w-full" />
-            </div>
+            )
           ) : kind === 'pdf' ? (
             mediaError ? (
               renderDownloadFallback(mediaError, true)
@@ -308,9 +323,16 @@ export function FilePreviewModal({
                 <span>Loading document preview...</span>
               </div>
             ) : (
-              <pre className="w-full max-h-[75vh] overflow-auto p-4 rounded-xl bg-zinc-950 text-zinc-100 border border-white/10 font-mono text-xs whitespace-pre-wrap break-words">
-                {textBody}
-              </pre>
+              <div className="w-full space-y-2">
+                {file.sizeBytes !== undefined && file.sizeBytes > 524_288 && (
+                  <Alert tone="info">
+                    Showing the first 512 KB of this file. Download the file to view the full contents.
+                  </Alert>
+                )}
+                <pre className="w-full max-h-[75vh] overflow-auto p-4 rounded-xl bg-zinc-950 text-zinc-100 border border-white/10 font-mono text-xs whitespace-pre-wrap break-words">
+                  {textBody}
+                </pre>
+              </div>
             )
           ) : (
             renderDownloadFallback(

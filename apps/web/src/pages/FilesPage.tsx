@@ -263,6 +263,7 @@ export function FilesPage() {
   const dragCounterRef = useRef(0);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const migrateAbortRef = useRef(false);
+  const loadFilesSeqRef = useRef(0);
 
   const filterPanelId = useId();
   const typeFilterId = useId();
@@ -303,12 +304,13 @@ export function FilesPage() {
       ]);
       setAllFolders(tree);
       setAccounts(accs);
-    } catch {
-      // Handled by main load banner if needed
+    } catch (err) {
+      setError((prev) => prev || (err instanceof Error ? err.message : 'Failed to load folders or Drives'));
     }
   }, []);
 
   const loadFiles = useCallback(async () => {
+    const seq = ++loadFilesSeqRef.current;
     setLoading(true);
     setError('');
     try {
@@ -328,14 +330,18 @@ export function FilesPage() {
         pagination: { page: number; pageSize: number; total: number };
       }>(`/api/files?${params.toString()}`);
 
+      if (seq !== loadFilesSeqRef.current) return;
       setFolders(res.folders);
       setFiles(res.files);
       setTotalFiles(res.pagination.total);
       setSelectedIds(new Set());
     } catch (err) {
+      if (seq !== loadFilesSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load files');
     } finally {
-      setLoading(false);
+      if (seq === loadFilesSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [currentFolderId, debouncedQuery, typeFilter, accountFilter, sortBy, sortOrder, page]);
 
@@ -367,9 +373,39 @@ export function FilesPage() {
     void loadDuplicates(false);
   }, [loadDuplicates]);
 
+  useEffect(() => {
+    return () => {
+      migrateAbortRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!migrateBusy) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [migrateBusy]);
+
   // Clipboard paste-to-upload support
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('[role="dialog"]')))
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) {
+        return;
+      }
       const pasted = e.clipboardData?.files;
       if (pasted && pasted.length > 0) {
         enqueueFiles(pasted, {

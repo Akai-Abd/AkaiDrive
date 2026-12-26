@@ -4,6 +4,7 @@ import { isInlinePreviewable } from '@akaidrive/shared';
 import { getDb } from '../db/index.js';
 import { files, folders, storageAccounts, uploads } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
+import { rateLimit } from '../lib/rate-limit.js';
 import { isValidUuid } from '../lib/validation.js';
 import { isTargetWithinApiKeyScope, requireApiKeyScope } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
@@ -20,6 +21,8 @@ const createFolderSchema = z.object({
 });
 
 export function registerApiV1Routes(app: AppHono): void {
+  app.use('/api/v1/*', rateLimit({ bucket: 'api-v1', maxRequests: 120, windowSeconds: 60 }));
+
   app.post('/api/v1/uploads/init', requireApiKeyScope('files:write'), async (c) => {
     const parsed = initUploadSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) {
@@ -230,12 +233,19 @@ export function registerApiV1Routes(app: AppHono): void {
     try {
       result = await adapter.download(file.providerFileId, rangeHeader, c.req.raw.signal);
     } catch (err) {
-      const status = (err as { statusCode?: number }).statusCode === 404 ? 404 : 502;
+      const rawStatus = (err as { statusCode?: number }).statusCode;
+      const status = rawStatus === 404 ? 404 : rawStatus === 416 ? 416 : 502;
+      const code =
+        status === 404
+          ? 'NOT_FOUND'
+          : status === 416
+            ? 'RANGE_NOT_SATISFIABLE'
+            : 'PROVIDER_UNAVAILABLE';
       return c.json(
         {
           success: false,
           error: {
-            code: status === 404 ? 'NOT_FOUND' : 'PROVIDER_UNAVAILABLE',
+            code,
             message: err instanceof Error ? err.message : 'Failed to fetch file from Google Drive',
           },
         },

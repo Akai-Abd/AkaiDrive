@@ -1,5 +1,9 @@
+import { type SQL } from 'drizzle-orm';
+import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetEnvCacheForTest } from '../config/env.js';
+
+const sqliteDialect = new SQLiteSyncDialect();
 
 const mockState = vi.hoisted(() => ({
   staleUploads: [] as Array<Record<string, unknown>>,
@@ -10,6 +14,7 @@ const mockState = vi.hoisted(() => ({
   insertedFiles: [] as Array<Record<string, unknown>>,
   uploadUpdates: [] as Array<Record<string, unknown>>,
   accountQuotaUpdates: [] as Array<Record<string, unknown>>,
+  lastChanges: 0,
   onConflictDoNothingCalled: false,
   simulateInsertConflict: false,
   dedupResult: null as { upload: Record<string, unknown>; account: Record<string, unknown>; deduplicated: boolean } | null,
@@ -52,10 +57,12 @@ vi.mock('../db/index.js', () => {
       values: vi.fn((vals: Record<string, unknown>) => {
         const execInsert = () => {
           if (mockState.simulateInsertConflict) {
+            mockState.lastChanges = 0;
             return [];
           }
           const row = { id: 'file-1', ...vals };
           mockState.insertedFiles.push(row);
+          mockState.lastChanges = 1;
           return [row];
         };
         return {
@@ -70,16 +77,34 @@ vi.mock('../db/index.js', () => {
       }),
     })),
     update: vi.fn(() => ({
-      set: vi.fn((vals: Record<string, unknown>) => {
-        if ('quotaUsedBytes' in vals) {
-          mockState.accountQuotaUpdates.push(vals);
-        } else {
-          mockState.uploadUpdates.push(vals);
-        }
-        return { where: vi.fn(async () => []) };
-      }),
+      set: vi.fn((vals: Record<string, unknown>) => ({
+        where: vi.fn((whereClause?: SQL) => {
+          const runUpdate = () => {
+            if ('quotaUsedBytes' in vals) {
+              const sqlText = whereClause ? sqliteDialect.sqlToQuery(whereClause).sql : '';
+              const requiresChanges = sqlText.includes('changes() > 0');
+              if (!requiresChanges || mockState.lastChanges > 0) {
+                mockState.accountQuotaUpdates.push(vals);
+              }
+            } else {
+              mockState.uploadUpdates.push(vals);
+            }
+            return [{ id: 'up-1' }];
+          };
+          return {
+            returning: vi.fn(async () => runUpdate()),
+            then: (resolve: (v: unknown[]) => void) => Promise.resolve().then(runUpdate).then(resolve),
+          };
+        }),
+      })),
     })),
-    batch: vi.fn(async (queries: Promise<unknown>[]) => Promise.all(queries)),
+    batch: vi.fn(async (queries: Promise<unknown>[]) => {
+      const results: unknown[] = [];
+      for (const q of queries) {
+        results.push(await q);
+      }
+      return results;
+    }),
   };
 
   return {
@@ -168,6 +193,7 @@ describe('Upload idempotency and reconciliation', () => {
     mockState.insertedFiles = [];
     mockState.uploadUpdates = [];
     mockState.accountQuotaUpdates = [];
+    mockState.lastChanges = 0;
     mockState.onConflictDoNothingCalled = false;
     mockState.simulateInsertConflict = false;
     mockState.adapter.initUpload.mockReset();
@@ -260,8 +286,8 @@ describe('Upload idempotency and reconciliation', () => {
     expect(mockState.uploadUpdates[0]).toMatchObject({
       status: 'completed',
       reservedBytes: 0,
-      fileId: 'file-1',
     });
+    expect(mockState.uploadUpdates[0].fileId).toBeDefined();
     expect(mockState.adapter.abortUpload).not.toHaveBeenCalled();
   });
 

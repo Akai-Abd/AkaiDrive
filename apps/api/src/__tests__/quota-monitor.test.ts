@@ -149,9 +149,15 @@ function createMockDb(): Database {
     })),
     update: vi.fn(() => ({
       set: vi.fn((vals: Record<string, unknown>) => ({
-        where: vi.fn(async () => {
+        where: vi.fn((whereClause?: SQL) => {
           mockState.accountUpdates.push({ set: vals });
-          return [];
+          const compiled = whereClause ? sqliteDialect.sqlToQuery(whereClause) : null;
+          const id = compiled?.params[0];
+          const returned = typeof id === 'string' ? [{ id }] : [{ id: 'updated' }];
+          return {
+            returning: vi.fn(async () => returned),
+            then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+          };
         }),
       })),
     })),

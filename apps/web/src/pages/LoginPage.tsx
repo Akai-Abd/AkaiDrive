@@ -6,9 +6,31 @@ import { Alert, Button } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiRequest } from '../lib/api';
 
+const ALLOWED_LOGIN_ERRORS = new Set([
+  'Missing verification token',
+  'Invalid or expired verification token',
+  'Please sign in first',
+  'Google OAuth credentials are not configured',
+  'oauth_cancelled',
+  'invalid_oauth_state',
+  'Google authentication failed. Please try again.',
+  'unverified_google_email',
+  'registration_disabled',
+  'An account with this email already exists. Please sign in with your password.',
+  'access_denied',
+]);
+
+function resolveLoginError(raw: string | null): string {
+  if (!raw) return '';
+  if (ALLOWED_LOGIN_ERRORS.has(raw)) {
+    return `OAuth error: ${raw}`;
+  }
+  return 'Authentication failed. Please try again.';
+}
+
 export function LoginPage() {
   const { features, refreshUser, theme, toggleTheme } = useAuth();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const resetToken = searchParams.get('token');
   const oauthError = searchParams.get('error');
   const verified = searchParams.get('verified');
@@ -25,16 +47,16 @@ export function LoginPage() {
   const [passwordConfirmation, setPasswordConfirmation] = useState('');
   const [error, setError] = useState(
     oauthError
-      ? `OAuth error: ${oauthError}`
+      ? resolveLoginError(oauthError)
       : verifyPending && emailError
-        ? 'Account created, but verification email could not be sent. Check email (Resend) settings.'
+        ? 'Account created, but verification email could not be sent. Check email webhook settings.'
         : '',
   );
   const [notice, setNotice] = useState(
     verified
       ? 'Email verified. You may now sign in.'
       : verifyPending && !emailError
-        ? `Account created! Please check ${verifyEmailParam || 'your email'} and verify your email before signing in.`
+        ? 'Account created! Please check your email and verify your account before signing in.'
         : '',
   );
   const [pendingVerifyEmail, setPendingVerifyEmail] = useState(verifyPending ? verifyEmailParam : '');
@@ -110,6 +132,8 @@ export function LoginPage() {
           method: 'POST',
           body: JSON.stringify({ token: resetToken, password }),
         });
+        setPassword('');
+        setSearchParams({}, { replace: true });
         setNotice('Password reset successful. Please sign in.');
         setMode('login');
       }

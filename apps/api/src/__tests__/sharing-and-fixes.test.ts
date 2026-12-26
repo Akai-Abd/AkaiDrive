@@ -243,7 +243,7 @@ describe('Validation, Drive retry, and Sharing integration', () => {
     );
 
     await adapter.uploadChunk({
-      providerUploadId: 'https://drive.example/upload',
+      providerUploadId: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=1',
       partNumber: 1,
       startByte: 0,
       totalBytes: null,
@@ -252,7 +252,7 @@ describe('Validation, Drive retry, and Sharing integration', () => {
     });
 
     const finalRes = await adapter.uploadChunk({
-      providerUploadId: 'https://drive.example/upload',
+      providerUploadId: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=1',
       partNumber: 2,
       startByte: 5,
       totalBytes: null,

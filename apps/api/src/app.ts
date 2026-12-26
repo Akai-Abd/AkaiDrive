@@ -14,15 +14,37 @@ import { registerUploadRoutes } from './routes/uploads.js';
 import { registerWebhookRoutes } from './routes/webhooks.js';
 import type { HonoAppEnv } from './types/hono.js';
 
+function normalizeOrigin(raw: string): string {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return raw.trim().replace(/\/+$/, '');
+  }
+}
+
 export function buildApp() {
   const app = new Hono<HonoAppEnv>();
+  const corsCache = new Map<string, ReturnType<typeof cors>>();
 
   app.use('/api/*', async (c, next) => {
+    const requestId = c.req.header('cf-ray') || crypto.randomUUID();
+    c.header('X-Request-Id', requestId);
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
     const env = getEnv();
-    const middleware = cors({
-      origin: [env.APP_URL, env.API_URL],
-      credentials: true,
-    });
+    if (env.NODE_ENV === 'production') {
+      c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    const origins = Array.from(
+      new Set([normalizeOrigin(env.APP_URL), normalizeOrigin(env.API_URL)]),
+    );
+    const cacheKey = origins.join('|');
+    let middleware = corsCache.get(cacheKey);
+    if (!middleware) {
+      middleware = cors({ origin: origins, credentials: true });
+      corsCache.set(cacheKey, middleware);
+    }
     return middleware(c, next);
   });
 

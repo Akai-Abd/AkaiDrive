@@ -1,6 +1,6 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { DriveAccessStatus, RoutingPolicy, UserRole } from '@akaidrive/shared';
-import { apiRequest } from '../lib/api';
+import { ApiError, apiRequest } from '../lib/api';
 
 export interface AuthUser {
   id: string;
@@ -57,8 +57,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }>('/api/auth/me');
       setUser(res.user);
       setFeatures(res.features);
-    } catch {
-      setUser(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setUser(null);
+      }
       try {
         const pub = await apiRequest<{ allowRegistration: boolean; googleOAuthEnabled: boolean }>(
           '/api/auth/public-config',
@@ -77,25 +79,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser]);
 
   const logout = useCallback(async () => {
-    try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
-      setUser(null);
-    } catch (err) {
-      throw err;
-    }
+    await apiRequest('/api/auth/logout', { method: 'POST' });
+    setUser(null);
   }, []);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  return (
-    <AuthContext.Provider
-      value={{ user, loading, features, theme, toggleTheme, refreshUser, logout }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const contextValue = useMemo(
+    () => ({ user, loading, features, theme, toggleTheme, refreshUser, logout }),
+    [user, loading, features, theme, toggleTheme, refreshUser, logout],
   );
+
+  return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth() {
