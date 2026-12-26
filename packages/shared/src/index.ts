@@ -27,6 +27,36 @@ export type FileStatus = 'active' | 'trashed' | 'missing' | 'conflict';
 
 export type ConflictResolution = 'keep_akaidrive' | 'keep_provider' | 'save_both';
 
+export const ALL_API_KEY_SCOPES = ['files:read', 'files:write', 'files:delete'] as const;
+export type ApiKeyScope = 'files:read' | 'files:write' | 'files:delete';
+
+export type ShareMode = 'view' | 'upload';
+
+export type MigrationJobStatus =
+  | 'queued'
+  | 'copying'
+  | 'verifying'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export const ALL_WEBHOOK_EVENTS = [
+  'file.uploaded',
+  'upload.failed',
+  'sync.conflict',
+  'storage.auth_expired',
+  'storage.low_quota',
+  'request.uploaded',
+] as const;
+
+export type WebhookEventType =
+  | 'file.uploaded'
+  | 'upload.failed'
+  | 'sync.conflict'
+  | 'storage.auth_expired'
+  | 'storage.low_quota'
+  | 'request.uploaded';
+
 export type ApiErrorCode =
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'

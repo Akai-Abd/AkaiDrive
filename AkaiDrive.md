@@ -15,8 +15,8 @@ Connect multiple Google Drive accounts into one intelligent storage platform.
 | Product name         | AkaiDrive                                        |
 | Product category     | Cloud Storage Management                         |
 | Document type        | Product & Technical Architecture Specification   |
-| Version              | 2.1 (Cloudflare Workers + D1 Production Release) |
-| Status               | Implemented & Deployed (`https://cloudex.eu.cc`) |
+| Version              | 2.2 (Tier 1 & Tier 2 Roadmap Release)          |
+| Status               | Implemented (`https://cloudex.eu.cc`; S3-compatible adapter deferred) |
 | Target platform      | Web application (React 18 SPA + Hono Edge API)   |
 | Deployment           | Cloudflare Workers + Static Assets + D1 + Cron   |
 | Primary audience     | Individuals, developers, small teams             |
@@ -623,16 +623,25 @@ Before an upload:
 
 Capacity reservation must be atomic enough to prevent concurrent uploads from overcommitting the same known quota.
 
-### **FR-UPLOAD-008: Failure Handling**
+### **FR-UPLOAD-008: Failure Handling & Automatic Failover (Implemented)**
 
-If the selected provider fails:
+If the selected provider fails during auto-routed uploads:
 
-- Record the failure.
-- Release any capacity reservation.
-- Clean up incomplete multipart uploads where possible.
-- Offer retry.
-- Allow routing to another provider when safe.
+- Record the failure and release any capacity reservation.
+- Clean up incomplete resumable uploads where possible.
+- Automatically retry on an eligible fallback Drive account via `excludeAccountIds` when the upload was auto-routed (`x-allow-failover: 1`), while **strictly honoring manual destination overrides** (never silently failing over when a user explicitly pins Drive A).
 - Avoid creating duplicate file records.
+
+### **FR-UPLOAD-009: Conditional Routing Rules (Implemented)**
+
+Users configure prioritized routing rules (`routing_rules` table, `/api/routing-rules/*`, **Settings → Routing Rules**) matching any combination of:
+
+- Target virtual folder (including descendants via ancestor lookup).
+- MIME prefix (e.g., `video/`, `image/`).
+- File extension (e.g., `zip`, `mp4`).
+- Minimum/maximum file size (`minSizeBytes`, `maxSizeBytes`).
+
+Rules override the target Drive account or routing policy (`most_available`, `round_robin`, `priority`) before falling back to the user's default routing policy.
 
 ## **6.5 File Management**
 
@@ -771,6 +780,22 @@ Preview support:
 
 The preview system must enforce file permissions and avoid exposing private provider credentials.
 
+### **FR-FILE-009: Checksum Duplicate Detection & Advisor (Implemented)**
+
+- Indexes `(user_id, checksum, size_bytes)` on `files` (`files_user_checksum_size_idx`).
+- Exposes `GET /api/files/duplicates` (grouped exact checksum matches with reclaimable bytes) and `POST /api/files/check-duplicate` (pre-upload warning), surfaced in `FilesPage` as a Duplicates Advisor view.
+- Deduplication deletes redundant physical file rows safely rather than introducing virtual ref-counted blobs, preserving the `files_storage_provider_id_idx` unique index.
+
+### **FR-FILE-010: Folder Upload & Streaming ZIP Store Downloads (Implemented)**
+
+- `POST /api/folders/ensure-path` creates nested virtual folders for directory uploads while rejecting `..` traversal or absolute path segments and deduplicating overlapping prefixes.
+- Zero-buffer **ZIP STORE** streaming (method `0`, IEEE 802.3 CRC-32, capped at `200` files / `2 GiB`) powers `GET /api/folders/:id/download`, `POST /api/files/download-zip`, and `GET /api/public/shares/:token/download-zip` with D1 `IN` query chunking (`50` IDs/batch) and path-traversal sanitization.
+
+### **FR-FILE-011: Cross-Account Streaming Migration & Drive Evacuation (Implemented)**
+
+- Tracks migrations in `migration_jobs` via `/api/migrations/*` (`POST /`, `GET /`, `POST /:id/step`, `POST /:id/cancel`) and full-account evacuation via `POST /api/storage-accounts/:id/evacuate`.
+- Streams content in `16 MiB` (`64 × 256 KiB`) chunks directly from source Drive to destination Drive, verifies copied `sizeBytes` before atomically swapping metadata via `db.batch`, and **never deletes the source Drive object until the swap succeeds**.
+
 ## **6.6 Google Drive Synchronization**
 
 P0
@@ -818,6 +843,11 @@ Show:
 - Number of changes.
 - Number of errors.
 - Failed items.
+
+### **FR-SYNC-005: Background Sync & Quota Health Monitoring (Implemented)**
+
+- The 15-minute Cron Trigger rotates stale account quota checks (`refreshStaleAccountQuotas`, default `6h` staleness, `3` accounts/run, excluding `auth_expired` and backing off recent errors) and background Drive change-cursor syncs (`runScheduledSyncs`, default `1h` staleness, `1` account/run).
+- Low-quota (`lowSpaceAlertPct`, default `90%`) and `auth_expired` alerts fire on a `24h` per-account cooldown (`lastAlertedAt`) to respect the Apps Script `100` emails/day cap. Outbound webhooks (`storage.low_quota`, `storage.auth_expired`) dispatch independently of email success/failure (and even if owner email is missing), stamping `lastAlertedAt` whenever either email or a matching webhook runs.
 
 ## **6.7 Sharing and Collaboration**
 
@@ -902,8 +932,18 @@ The system must support:
 - Sandboxed inline preview headers (`Content-Security-Policy: sandbox` for non-PDF inline responses and unsafe XML/HTML/SVG MIME downgrades to `text/plain`); `PublicSharePage` fetches text previews and renders them as escaped text inside a dark `<pre>` block instead of an iframe.
 - Expiration.
 - Revocation.
-- Access logging.
-- Download restrictions.
+- Access logging & analytics (`accessCount`, `lastAccessedAt`, optional `maxDownloads` cap with refund on first-entry ZIP open failure).
+- Download restrictions and folder ZIP downloads (`GET /api/public/shares/:token/download-zip`).
+
+### **FR-SHARE-007: Reverse Share Drop-Zones (Implemented)**
+
+- Share links support `mode: 'view' | 'upload'`. Upload-only drop-zone links (`/r/:token`) accept chunked uploads into a target folder via `POST /api/public/requests/:token/init`, `PUT /api/public/requests/:token/chunk/:uploadId`, and `POST /api/public/requests/:token/cancel/:uploadId`.
+- Enforce optional password unlock, `maxFileSizeBytes`, and atomic `maxTotalBytes` / `uploadedTotalBytes` budget reservations (with automatic refund on cancel/failure), rate limiting, and `request.uploaded` webhook dispatch.
+- Upload-mode tokens strictly reject `GET /api/public/shares/:token/content` and `download-zip` and never expose existing files in the target folder.
+
+### **FR-SHARE-008: Folder Permission Inheritance Query (Implemented)**
+
+- `getUserAccessForFolder` resolves inherited grants via a single SQLite `WITH RECURSIVE` CTE (max depth `32`, cycle-safe visited tracking), preserving `owner` > closest non-null grant (`editor` > `viewer`), stopping at deleted or foreign-owner ancestors.
 
 ## **6.8 Developer API**
 
@@ -1035,18 +1075,18 @@ const result = await response.json();
 console.log(result);
 ```
 
-### **FR-API-007: API Restrictions**
+### **FR-API-007: Scoped Keys, Folder Pinning, Chunked CRUD & Webhooks (Implemented)**
 
-The API must enforce:
+The API enforces file-size limits, user storage permissions, upload routing rules, rate limits, authentication, and request validation.
 
-- File-size limits.
-- User storage permissions.
-- Upload routing policies.
-- Rate limits.
-- Authentication.
-- Request validation.
-
-The initial API should support file upload only. Additional endpoints can be introduced in later releases.
+- **Scopes & Pinning:** API keys (`api_keys`) store `scopesJson` (`files:read`, `files:write`, `files:delete`) and optional `scopedFolderId` (automatically cleared/revoked if the pinned folder is hard-deleted by recycle-bin purge).
+- **Endpoints (`/api/v1/*`):**
+  - `POST /api/v1/uploads` (single-request upload)
+  - `POST /api/v1/uploads/init` and `PUT /api/v1/uploads/:id/chunk` (chunked `>100 MB` uploads, `files:write`)
+  - `GET /api/v1/files` and `GET /api/v1/files/:id/content` (`files:read`)
+  - `DELETE /api/v1/files/:id` (`files:delete`)
+  - `POST /api/v1/folders` (`files:write`)
+- **Signed Outbound Webhooks (`/api/webhooks/*`):** Users register HTTPS webhook endpoints (`webhooks`, `webhook_deliveries`) subscribed to `file.uploaded`, `upload.failed`, `sync.conflict`, `storage.auth_expired`, `storage.low_quota`, and `request.uploaded`. Payloads carry `X-AkaiDrive-Signature` (`HMAC-SHA256`, `t=<ts>,v1=<hex>`), secrets are encrypted at rest with `AES-256-GCM`, redirects are disabled (`redirect: 'manual'`), and URL validation enforces strict SSRF blocking (HTTPS only, no credentials, rejects loopback/private/link-local/metadata IPv4/IPv6 and obfuscated numeric hosts). Delivery history is pruned to the latest `50` entries per webhook.
 
 ## **6.9 Activity Logs**
 
@@ -1130,7 +1170,7 @@ Authenticated routes share a persistent shell (`Layout.tsx`) with a `/logo.png` 
 - **`Infrastructure`**: `Google Drives` (`/storage`), `Activity` (`/activity`)
 - **`Developer & Account`**: `API Keys` (`/api-keys`), `Settings` (`/settings`)
 
-Standalone public/legal routes (`/login`, `/reset-password`, `/s/:token`, `/embed/:token`, `/privacy`, and `/terms`) also use the `/logo.png` brand mark and `zinc` + `#09090b` styling.
+Standalone public/legal routes (`/login`, `/reset-password`, `/s/:token`, `/r/:token`, `/embed/:token`, `/privacy`, and `/terms`) also use the `/logo.png` brand mark and `zinc` + `#09090b` styling.
 
 ## **7.2 Dashboard Layout**
 
@@ -1298,7 +1338,7 @@ Requirements:
 
 # **9. Database Architecture (Cloudflare D1 / SQLite)**
 
-AkaiDrive maintains a 14-table metadata database on **Cloudflare D1 (SQLite)** managed with Drizzle ORM (`apps/api/src/db/schema.ts` and `apps/api/drizzle/0000_nice_ulik.sql`, `0001_yummy_speed_demon.sql`).
+AkaiDrive maintains an 18-table metadata database on **Cloudflare D1 (SQLite)** managed with Drizzle ORM (`apps/api/src/db/schema.ts` and migrations `0000_nice_ulik.sql`, `0001_yummy_speed_demon.sql`, `0002_parallel_the_captain.sql`).
 
 | Table | Purpose |
 | :--- | :--- |
@@ -1306,16 +1346,20 @@ AkaiDrive maintains a 14-table metadata database on **Cloudflare D1 (SQLite)** m
 | `sessions` | HTTP-only session token hashes (`SHA-256`) and expiry |
 | `password_reset_tokens` | Expiring single-use password reset token hashes |
 | `settings` | Admin settings (`google_client_id`, encrypted secret, `recycle_retention_days`, `email_verification_required`) |
-| `storage_accounts` | Connected Google Drives, `AES-256-GCM` encrypted OAuth credentials, quota & sync cursors |
+| `storage_accounts` | Connected Google Drives, `AES-256-GCM` encrypted OAuth credentials, quota & sync cursors, `low_space_alert_pct`, `last_alerted_at` |
 | `routing_state` | Per-user `lastRoundRobinAccountId` cursor |
 | `folders` | Virtual folder hierarchy and soft-delete timestamps |
-| `files` | File metadata, `providerFileId`, MIME/extension, checksum, conflict payload, recycle timestamps (unique index on `(storage_account_id, provider_file_id)` via `0001_yummy_speed_demon.sql`) |
+| `files` | File metadata, `providerFileId`, MIME/extension, checksum, conflict payload, recycle timestamps (unique index on `(storage_account_id, provider_file_id)` via `0001_yummy_speed_demon.sql`, checksum index `files_user_checksum_size_idx` via `0002_parallel_the_captain.sql`) |
 | `uploads` | Resumable upload sessions, byte progress, `partsJson`, reservations, idempotency keys |
-| `api_keys` | Developer API key hashes (`akd_live_...`), prefixes, revocations |
-| `shares` | Public share link hashes, optional passwords, expiration, download restrictions |
+| `api_keys` | Developer API key hashes (`akd_live_...`), prefixes, `scopes_json`, optional `scoped_folder_id`, revocations |
+| `shares` | Public share & drop-zone link hashes, `mode` (`view`/`upload`), optional passwords, expiration, `max_file_size_bytes`, `max_total_bytes`, `uploaded_total_bytes`, `max_downloads`, `access_count`, `last_accessed_at` |
 | `permissions` | Private user grants on files/folders (`viewer` / `editor`) |
 | `activities` | Audit log events |
 | `sync_jobs` | Google Drive synchronization run history and per-item failure diagnostics |
+| `migration_jobs` | Cross-account streaming file migration jobs, chunk progress, destination IDs, and cleanup state |
+| `routing_rules` | Conditional upload routing rules (folder, MIME prefix, extension, size bounds, target Drive/policy override) |
+| `webhooks` | Outbound webhook endpoints, `AES-256-GCM` encrypted signing secrets, subscribed events, last status |
+| `webhook_deliveries` | Outbound webhook delivery audit log (pruned to latest `50` per webhook) |
 
 ## **9.1 Important File Fields**
 
@@ -1665,7 +1709,7 @@ AkaiDrive runs serverless on Cloudflare (`https://cloudex.eu.cc`) via `apps/web/
 
 - **Edge Compute & SPA**: Single Cloudflare Worker (`akaidrive`) with Workers Static Assets (`notFoundHandling: 'single-page-application'`, `runWorkerFirst: ['/api/*']`, `nodejs_compat`).
 - **Database**: Cloudflare D1 SQLite database (`akaidrive`), migrated via Drizzle SQL (`apps/api/drizzle`).
-- **Scheduled Cleanup**: Cloudflare Cron Trigger (`*/15 * * * *`) invoking `reconcileStaleUploads`, `cleanupExpiredUploads`, `recoverStaleSyncs`, and `purgeExpiredRecycleBin`.
+- **Scheduled Maintenance**: Cloudflare Cron Trigger (`*/15 * * * *`) invoking all 6 passes sequentially: `reconcileStaleUploads`, `cleanupExpiredUploads`, `recoverStaleSyncs`, `refreshStaleAccountQuotas`, `runScheduledSyncs`, and `purgeExpiredRecycleBin` (which also clears/revokes `api_keys` pinned to expired folders before hard deletion).
 - **Rate Limiting**: Cloudflare Cache API (`429 RATE_LIMITED`) on authentication, email, and public share unlock routes.
 - **Transactional Email**: HTTPS webhook (`MAIL_WEBHOOK_URL` / `MAIL_WEBHOOK_SECRET`) calling a deployed Google Apps Script mailer (`100` emails/day via Gmail `MailApp`).
 
@@ -1728,14 +1772,16 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 | ------------------ | -------------------------------------------------------- |
 | Frontend           | React 18, TypeScript 5.7, Vite 7, Tailwind CSS v4, React Router 7, Framer Motion, Lucide Icons (Unified `zinc` + `#09090b` UI, `components/ui/*`, `ErrorBoundary`, `ToastContext`) |
 | Backend / Edge API | Hono 4 on Cloudflare Workers (`compatibilityDate: 2026-11-27`, `nodejs_compat`) |
-| Database & ORM     | Cloudflare D1 (SQLite, 14 tables) + Drizzle ORM 0.38     |
-| Background Jobs    | Cloudflare Cron Trigger (`*/15 * * * *`)                 |
+| Database & ORM     | Cloudflare D1 (SQLite, 18 tables) + Drizzle ORM 0.38     |
+| Background Jobs    | Cloudflare Cron Trigger (`*/15 * * * *`, 6 passes)       |
 | Authentication     | HttpOnly Sessions, PBKDF2-SHA256 (`10,000` iter), Google OAuth |
 | Cryptography       | WebCrypto (`AES-256-GCM`, `HMAC-SHA256`, `SHA-256`)      |
 | Email Delivery     | HTTPS Webhook -> Google Apps Script (`MailApp`)          |
-| Streaming Uploads  | Client `16 MiB` sequential chunks (`PUT /api/uploads/:id/chunk`) |
+| Outbound Webhooks  | `HMAC-SHA256` signed HTTPS POST with SSRF guard (`5s` timeout) |
+| Streaming Uploads  | Shared `16 MiB` sequential chunk uploader (`chunk-uploader.ts`) |
+| Archive Downloads  | Zero-buffer ZIP STORE stream (`200` files / `2 GiB` cap) |
 | Rate Limiting      | Cloudflare Cache API per-IP sliding/fixed windows        |
-| Testing            | Vitest 2 (9 test suites / 60 unit & integration tests)   |
+| Testing            | Vitest 2 (18 test suites / 164 unit & integration tests) |
 | Legal & Branding   | Public `/privacy`, `/terms`, `/logo.png`, Verified GCP Brand |
 
 ---
@@ -1756,8 +1802,9 @@ These decisions need confirmation before finalizing the engineering specificatio
 | Should Drive synchronization scan all files?             | No, managed root only           |
 | Should public sharing be enabled by default?             | No                              |
 | Should deleted files be permanently deleted immediately? | No                              |
-| Should upload retries automatically change providers?    | Only when safe                  |
+| Should upload retries automatically change providers?    | **Resolved** — Yes when auto-routed; strictly respects manual Drive pins (`FR-UPLOAD-008`) |
 | Should users be allowed to access admin settings?        | Admin only                      |
+| Should S3-compatible providers (R2 / B2 / MinIO) be added? | **Not implemented / deferred** (`ProviderType` remains `'google_drive'`) |
 
 # **21. Final Product Definition**
 

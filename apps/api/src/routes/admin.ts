@@ -1,8 +1,9 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { ALL_API_KEY_SCOPES, type ApiKeyScope } from '@akaidrive/shared';
+import { and, desc, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { scheduleBackground } from '../config/env.js';
 import { getDb } from '../db/index.js';
-import { apiKeys, files, users } from '../db/schema.js';
+import { apiKeys, files, folders, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
 import { generateSecureToken, sha256Hex } from '../lib/crypto.js';
 import { sendMail } from '../lib/mailer.js';
@@ -26,6 +27,8 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
         id: apiKeys.id,
         name: apiKeys.name,
         keyPrefix: apiKeys.keyPrefix,
+        scopesJson: apiKeys.scopesJson,
+        scopedFolderId: apiKeys.scopedFolderId,
         expiresAt: apiKeys.expiresAt,
         revokedAt: apiKeys.revokedAt,
         lastUsedAt: apiKeys.lastUsedAt,
@@ -41,6 +44,8 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
     const schema = z.object({
       name: z.string().trim().min(1).max(80),
       expiresInDays: z.number().int().positive().max(3650).nullable().optional(),
+      scopes: z.array(z.enum(ALL_API_KEY_SCOPES)).min(1).max(ALL_API_KEY_SCOPES.length).optional(),
+      scopedFolderId: z.string().uuid().nullable().optional(),
     });
     const parsed = schema.safeParse(await parseJsonBody(c));
     if (!parsed.success) {
@@ -53,14 +58,39 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
       );
     }
 
+    const db = getDb();
+    const authUser = c.get('authUser')!;
+    const scopes: ApiKeyScope[] = parsed.data.scopes
+      ? Array.from(new Set(parsed.data.scopes))
+      : ['files:write'];
+    const scopedFolderId = parsed.data.scopedFolderId ?? null;
+
+    if (scopedFolderId) {
+      const [folder] = await db
+        .select({ id: folders.id })
+        .from(folders)
+        .where(
+          and(
+            eq(folders.id, scopedFolderId),
+            eq(folders.userId, authUser.id),
+            isNull(folders.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (!folder) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Scoped folder not found' } },
+          404,
+        );
+      }
+    }
+
     const rawSecret = `akd_live_${generateSecureToken(28)}`;
     const prefix = rawSecret.slice(0, 16);
     const expiresAt = parsed.data.expiresInDays
       ? new Date(Date.now() + parsed.data.expiresInDays * 86_400_000)
       : null;
 
-    const db = getDb();
-    const authUser = c.get('authUser')!;
     const [created] = await db
       .insert(apiKeys)
       .values({
@@ -68,6 +98,8 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
         name: parsed.data.name,
         keyPrefix: prefix,
         keyHash: await sha256Hex(rawSecret),
+        scopesJson: scopes,
+        scopedFolderId,
         expiresAt,
       })
       .returning();
@@ -79,7 +111,7 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
       resourceId: created.id,
       status: 'success',
       ip: getClientIp(c),
-      metadata: { name: created.name },
+      metadata: { name: created.name, scopes, scopedFolderId },
     });
 
     return c.json(
@@ -89,6 +121,8 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
           id: created.id,
           name: created.name,
           keyPrefix: created.keyPrefix,
+          scopesJson: created.scopesJson,
+          scopedFolderId: created.scopedFolderId,
           rawKey: rawSecret,
           expiresAt: created.expiresAt,
           createdAt: created.createdAt,
@@ -363,8 +397,9 @@ export function registerAdminAndKeyRoutes(app: AppHono): void {
     }
 
     const db = getDb();
-    // Delete files first because files.storageAccountId references storage_accounts with ON DELETE RESTRICT.
-    const [, deletedRows] = await db.batch([
+    // Delete api_keys and files first: 0002 omitted ON DELETE SET NULL on api_keys.scoped_folder_id, and files.storageAccountId is ON DELETE RESTRICT.
+    const [, , deletedRows] = await db.batch([
+      db.delete(apiKeys).where(eq(apiKeys.userId, id)),
       db.delete(files).where(eq(files.userId, id)),
       db.delete(users).where(eq(users.id, id)).returning({ id: users.id, email: users.email }),
     ]);

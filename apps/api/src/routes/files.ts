@@ -16,14 +16,28 @@ import {
 import { z } from 'zod';
 import { isInlinePreviewable } from '@akaidrive/shared';
 import { getDb, type Database } from '../db/index.js';
-import { files, folders, storageAccounts } from '../db/schema.js';
+import { apiKeys, files, folders, storageAccounts } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
 import { isValidUuid, escapeIlike, getFileExtension } from '../lib/validation.js';
+import {
+  MAX_ZIP_FILES,
+  buildZipResponseHeaders,
+  createZipStoreStream,
+  sanitizeZipPathSegment,
+} from '../lib/zip-stream.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
+import { checkPotentialDuplicates, findDuplicateGroups } from '../services/duplicates.js';
 import { isAuthExpiredError } from '../services/google-oauth.js';
 import { getRecycleRetentionDays } from '../services/settings.js';
-import { buildFileStreamResponse, getUserAccessForFile, getUserAccessForFolder } from '../services/sharing.js';
+import {
+  buildFileStreamResponse,
+  chunkIds,
+  collectFolderZipPlan,
+  getUserAccessForFile,
+  getUserAccessForFolder,
+  validateAndHydrateZipItems,
+} from '../services/sharing.js';
 import { resolveConflict } from '../services/sync.js';
 import { refundAccountQuotas } from '../services/uploads.js';
 import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
@@ -34,9 +48,14 @@ function likeLower(column: AnyColumn, pattern: string): SQL {
 
 async function fetchAccountMap(accountIds: string[], db: Database) {
   const uniqueIds = Array.from(new Set(accountIds));
-  if (uniqueIds.length === 0) return new Map<string, typeof storageAccounts.$inferSelect>();
-  const rows = await db.select().from(storageAccounts).where(inArray(storageAccounts.id, uniqueIds));
-  return new Map(rows.map((a) => [a.id, a]));
+  const map = new Map<string, typeof storageAccounts.$inferSelect>();
+  for (const idBatch of chunkIds(uniqueIds)) {
+    const rows = await db.select().from(storageAccounts).where(inArray(storageAccounts.id, idBatch));
+    for (const row of rows) {
+      map.set(row.id, row);
+    }
+  }
+  return map;
 }
 
 async function setFilesTrashedOnProvider(
@@ -166,6 +185,202 @@ export function registerFileRoutes(app: AppHono): void {
       .where(and(eq(folders.userId, c.get('authUser')!.id), isNull(folders.deletedAt)))
       .orderBy(asc(folders.name));
     return c.json({ success: true, data: rows });
+  });
+
+  app.post('/api/folders/ensure-path', async (c) => {
+    const MAX_ENSURE_PATHS = 200;
+    const MAX_ENSURE_DEPTH = 20;
+    const MAX_ENSURE_UNIQUE_FOLDERS = 500;
+    const controlCharRe = /[\x00-\x1f\x7f]/;
+    const windowsDriveRe = /^[a-zA-Z]:/;
+
+    const schema = z.object({
+      baseFolderId: z.string().uuid().nullable().optional(),
+      paths: z.array(z.string().max(1024)).min(1).max(MAX_ENSURE_PATHS),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message || 'Invalid paths payload' },
+        },
+        400,
+      );
+    }
+
+    const parsedPaths: Array<{ normalized: string; segments: string[] }> = [];
+    const uniquePrefixes = new Set<string>();
+    for (const rawPath of parsed.data.paths) {
+      if (controlCharRe.test(rawPath)) {
+        return c.json(
+          { success: false, error: { code: 'VALIDATION_ERROR', message: 'Path contains invalid control characters' } },
+          400,
+        );
+      }
+      const normalized = rawPath.replace(/\\/g, '/');
+      if (normalized.length === 0 || normalized.startsWith('/') || normalized.endsWith('/')) {
+        return c.json(
+          { success: false, error: { code: 'VALIDATION_ERROR', message: 'Relative folder paths cannot be empty or absolute' } },
+          400,
+        );
+      }
+      if (windowsDriveRe.test(normalized)) {
+        return c.json(
+          { success: false, error: { code: 'VALIDATION_ERROR', message: 'Folder paths cannot contain drive prefixes' } },
+          400,
+        );
+      }
+      const rawSegments = normalized.split('/');
+      if (rawSegments.length > MAX_ENSURE_DEPTH) {
+        return c.json(
+          { success: false, error: { code: 'VALIDATION_ERROR', message: `Folder depth exceeds maximum of ${MAX_ENSURE_DEPTH}` } },
+          400,
+        );
+      }
+      const segments: string[] = [];
+      for (const seg of rawSegments) {
+        const trimmed = seg.trim();
+        if (
+          !trimmed ||
+          trimmed === '.' ||
+          trimmed === '..' ||
+          trimmed.length > 120 ||
+          windowsDriveRe.test(trimmed)
+        ) {
+          return c.json(
+            { success: false, error: { code: 'VALIDATION_ERROR', message: `Invalid folder segment: "${seg}"` } },
+            400,
+          );
+        }
+        segments.push(trimmed);
+      }
+      const canonical = segments.join('/');
+      parsedPaths.push({ normalized: canonical, segments });
+      for (let i = 1; i <= segments.length; i += 1) {
+        uniquePrefixes.add(segments.slice(0, i).join('/'));
+      }
+    }
+
+    if (uniquePrefixes.size > MAX_ENSURE_UNIQUE_FOLDERS) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: `Too many unique folders in request (max ${MAX_ENSURE_UNIQUE_FOLDERS})`,
+          },
+        },
+        400,
+      );
+    }
+
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const baseFolderId = parsed.data.baseFolderId ?? null;
+    if (baseFolderId) {
+      const [baseFolder] = await db
+        .select({ id: folders.id })
+        .from(folders)
+        .where(and(eq(folders.id, baseFolderId), eq(folders.userId, userId), isNull(folders.deletedAt)))
+        .limit(1);
+      if (!baseFolder) {
+        return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Base folder not found' } }, 404);
+      }
+    }
+
+    const existingFolders = await db
+      .select({ id: folders.id, parentId: folders.parentId, name: folders.name })
+      .from(folders)
+      .where(and(eq(folders.userId, userId), isNull(folders.deletedAt)));
+
+    const childMap = new Map<string, string>();
+    for (const row of existingFolders) {
+      const key = `${row.parentId ?? '__root__'}\0${row.name}`;
+      if (!childMap.has(key)) {
+        childMap.set(key, row.id);
+      }
+    }
+
+    const resolvedPrefixes = new Map<string, string>();
+    const pathToFolderId: Record<string, string> = {};
+
+    for (const item of parsedPaths) {
+      let parentId: string | null = baseFolderId;
+      for (let i = 0; i < item.segments.length; i += 1) {
+        const segment = item.segments[i];
+        const prefixKey = item.segments.slice(0, i + 1).join('/');
+        const cachedId = resolvedPrefixes.get(prefixKey);
+        if (cachedId) {
+          parentId = cachedId;
+          continue;
+        }
+
+        const lookupKey = `${parentId ?? '__root__'}\0${segment}`;
+        let folderId = childMap.get(lookupKey);
+        if (!folderId) {
+          const [created] = await db
+            .insert(folders)
+            .values({
+              userId,
+              parentId,
+              name: segment,
+            })
+            .returning({ id: folders.id });
+          folderId = created.id;
+          childMap.set(lookupKey, folderId);
+        }
+        resolvedPrefixes.set(prefixKey, folderId);
+        parentId = folderId;
+      }
+      if (parentId) {
+        pathToFolderId[item.normalized] = parentId;
+      }
+    }
+
+    return c.json({ success: true, data: { pathToFolderId } });
+  });
+
+  app.get('/api/folders/:id/download', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid folder ID' } }, 400);
+    }
+
+    const db = getDb();
+    const resolved = await getUserAccessForFolder(c.get('authUser')!.id, id, db);
+    if (!resolved) {
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Folder not found' } }, 404);
+    }
+    if (!resolved.access.allowDownload) {
+      return c.json(
+        { success: false, error: { code: 'FORBIDDEN', message: 'Download permission disabled for this folder' } },
+        403,
+      );
+    }
+
+    const plan = await collectFolderZipPlan(resolved.folder, db);
+    if ('error' in plan) {
+      return c.json(
+        { success: false, error: { code: plan.error.code, message: plan.error.message } },
+        plan.error.status,
+      );
+    }
+
+    const entries = plan.items.map((item) => ({
+      path: item.entryPath,
+      modifiedAt: item.file.updatedAt,
+      openStream: async () => {
+        const adapter = await createProviderAdapter(item.account);
+        const result = await adapter.download(item.file.providerFileId, undefined, c.req.raw.signal);
+        return result.stream;
+      },
+    }));
+
+    return new Response(createZipStoreStream(entries), {
+      status: 200,
+      headers: buildZipResponseHeaders(resolved.folder.name),
+    });
   });
 
   app.post('/api/folders', async (c) => {
@@ -305,28 +520,43 @@ export function registerFileRoutes(app: AppHono): void {
     }
 
     const folderIds = await getDescendantFolderIds(userId, id);
-    const activeInFolders = await db
-      .select()
-      .from(files)
-      .where(and(inArray(files.folderId, folderIds), eq(files.userId, userId), eq(files.status, 'active')));
+    const activeInFolders: Array<typeof files.$inferSelect> = [];
+    for (const folderBatch of chunkIds(folderIds)) {
+      const batchRows = await db
+        .select()
+        .from(files)
+        .where(and(inArray(files.folderId, folderBatch), eq(files.userId, userId), eq(files.status, 'active')));
+      activeInFolders.push(...batchRows);
+    }
     await setFilesTrashedOnProvider(activeInFolders, true, db);
 
     const retentionDays = await getRecycleRetentionDays(db);
     const now = new Date();
     const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
 
-    const batchUpdates = [
-      db
-        .update(folders)
-        .set({ deletedAt: now, updatedAt: now })
-        .where(and(eq(folders.userId, userId), inArray(folders.id, folderIds))),
-      // Detach collaborators' files to their root so deleting the folder never trashes or hides another user's Drive file.
-      db
-        .update(files)
-        .set({ folderId: null, updatedAt: now })
-        .where(and(inArray(files.folderId, folderIds), ne(files.userId, userId))),
-    ];
-    if (activeInFolders.length > 0) {
+    const batchUpdates: Array<Parameters<typeof db.batch>[0][number]> = [];
+    for (const folderBatch of chunkIds(folderIds)) {
+      batchUpdates.push(
+        // Clear scoped_folder_id (0002 omitted ON DELETE SET NULL) and revoke pinned keys so deletion never escalates scope.
+        db
+          .update(apiKeys)
+          .set({
+            scopedFolderId: null,
+            revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now.getTime()})`,
+          })
+          .where(inArray(apiKeys.scopedFolderId, folderBatch)),
+        db
+          .update(folders)
+          .set({ deletedAt: now, updatedAt: now })
+          .where(and(eq(folders.userId, userId), inArray(folders.id, folderBatch))),
+        // Detach collaborators' files to their root so deleting the folder never trashes or hides another user's Drive file.
+        db
+          .update(files)
+          .set({ folderId: null, updatedAt: now })
+          .where(and(inArray(files.folderId, folderBatch), ne(files.userId, userId))),
+      );
+    }
+    for (const fileBatch of chunkIds(activeInFolders.map((f) => f.id))) {
       batchUpdates.push(
         db
           .update(files)
@@ -337,10 +567,12 @@ export function registerFileRoutes(app: AppHono): void {
             originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
             updatedAt: now,
           })
-          .where(inArray(files.id, activeInFolders.map((f) => f.id))),
+          .where(inArray(files.id, fileBatch)),
       );
     }
-    await db.batch(batchUpdates as [typeof batchUpdates[0], ...typeof batchUpdates]);
+    if (batchUpdates.length > 0) {
+      await db.batch(batchUpdates as [typeof batchUpdates[0], ...typeof batchUpdates]);
+    }
 
     return c.json({ success: true, data: { deletedFolderIds: folderIds } });
   });
@@ -496,6 +728,123 @@ export function registerFileRoutes(app: AppHono): void {
     });
   });
 
+  app.get('/api/files/duplicates', async (c) => {
+    const result = await findDuplicateGroups(c.get('authUser')!.id, getDb());
+    return c.json({ success: true, data: result });
+  });
+
+  app.post('/api/files/check-duplicate', async (c) => {
+    const schema = z.object({
+      checksum: z.string().trim().max(128).nullable().optional(),
+      name: z.string().trim().max(255).nullable().optional(),
+      sizeBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message || 'Invalid duplicate check input',
+          },
+        },
+        400,
+      );
+    }
+
+    const matches = await checkPotentialDuplicates(c.get('authUser')!.id, parsed.data, getDb());
+    return c.json({ success: true, data: { matches } });
+  });
+
+  app.post('/api/files/download-zip', async (c) => {
+    const schema = z.object({
+      fileIds: z.array(z.string().uuid()).min(1).max(1000),
+    });
+    const parsed = schema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message || 'Invalid fileIds list' },
+        },
+        400,
+      );
+    }
+
+    const uniqueIds = Array.from(new Set(parsed.data.fileIds));
+    if (uniqueIds.length > MAX_ZIP_FILES) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'ZIP_LIMIT_EXCEEDED',
+            message: `Archive exceeds maximum of ${MAX_ZIP_FILES} files`,
+          },
+        },
+        413,
+      );
+    }
+
+    const db = getDb();
+    const userId = c.get('authUser')!.id;
+    const fileRows: Array<typeof files.$inferSelect> = [];
+    for (const idBatch of chunkIds(uniqueIds)) {
+      const batchRows = await db.select().from(files).where(inArray(files.id, idBatch));
+      fileRows.push(...batchRows);
+    }
+
+    const accessibleEntries: Array<{ entryPath: string; file: typeof files.$inferSelect }> = [];
+    let deniedDownloadCount = 0;
+    for (const file of fileRows) {
+      if (file.status !== 'active') continue;
+      if (file.userId === userId) {
+        accessibleEntries.push({ entryPath: sanitizeZipPathSegment(file.name, 'file'), file });
+        continue;
+      }
+      const resolved = await getUserAccessForFile(userId, file.id, db);
+      if (!resolved) continue;
+      if (!resolved.access.allowDownload) {
+        deniedDownloadCount += 1;
+        continue;
+      }
+      accessibleEntries.push({ entryPath: sanitizeZipPathSegment(file.name, 'file'), file: resolved.file });
+    }
+
+    if (accessibleEntries.length === 0) {
+      if (deniedDownloadCount > 0) {
+        return c.json(
+          { success: false, error: { code: 'FORBIDDEN', message: 'Download permission disabled for selected files' } },
+          403,
+        );
+      }
+      return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'No downloadable files found' } }, 404);
+    }
+
+    const plan = await validateAndHydrateZipItems(accessibleEntries, db);
+    if ('error' in plan) {
+      return c.json(
+        { success: false, error: { code: plan.error.code, message: plan.error.message } },
+        plan.error.status,
+      );
+    }
+
+    const entries = plan.items.map((item) => ({
+      path: item.entryPath,
+      modifiedAt: item.file.updatedAt,
+      openStream: async () => {
+        const adapter = await createProviderAdapter(item.account);
+        const result = await adapter.download(item.file.providerFileId, undefined, c.req.raw.signal);
+        return result.stream;
+      },
+    }));
+
+    return new Response(createZipStoreStream(entries), {
+      status: 200,
+      headers: buildZipResponseHeaders('akaidrive-files'),
+    });
+  });
+
   app.patch('/api/files/:id', async (c) => {
     const id = c.req.param('id');
     if (!isValidUuid(id)) {
@@ -628,10 +977,14 @@ export function registerFileRoutes(app: AppHono): void {
 
     const db = getDb();
     const userId = c.get('authUser')!.id;
-    const owned = await db
-      .select()
-      .from(files)
-      .where(and(eq(files.userId, userId), inArray(files.id, parsed.data.fileIds)));
+    const owned: Array<typeof files.$inferSelect> = [];
+    for (const idBatch of chunkIds(parsed.data.fileIds)) {
+      const batchRows = await db
+        .select()
+        .from(files)
+        .where(and(eq(files.userId, userId), inArray(files.id, idBatch)));
+      owned.push(...batchRows);
+    }
 
     if (owned.length === 0) {
       return c.json({ success: true, data: { affected: 0 } });
@@ -657,10 +1010,15 @@ export function registerFileRoutes(app: AppHono): void {
           return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Destination folder not found' } }, 404);
         }
       }
-      await db
-        .update(files)
-        .set({ folderId: parsed.data.folderId ?? null, updatedAt: now })
-        .where(inArray(files.id, ownedIds));
+      const moveStmts = chunkIds(ownedIds).map((idBatch) =>
+        db
+          .update(files)
+          .set({ folderId: parsed.data.folderId ?? null, updatedAt: now })
+          .where(inArray(files.id, idBatch)),
+      );
+      if (moveStmts.length > 0) {
+        await db.batch(moveStmts as [typeof moveStmts[0], ...typeof moveStmts]);
+      }
       return c.json({ success: true, data: { affected: ownedIds.length } });
     }
 
@@ -668,16 +1026,21 @@ export function registerFileRoutes(app: AppHono): void {
       await setFilesTrashedOnProvider(owned, true, db);
       const retentionDays = await getRecycleRetentionDays(db);
       const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
-      await db
-        .update(files)
-        .set({
-          status: 'trashed',
-          deletedAt: now,
-          purgeAfterAt,
-          originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
-          updatedAt: now,
-        })
-        .where(inArray(files.id, ownedIds));
+      const trashStmts = chunkIds(ownedIds).map((idBatch) =>
+        db
+          .update(files)
+          .set({
+            status: 'trashed',
+            deletedAt: now,
+            purgeAfterAt,
+            originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
+            updatedAt: now,
+          })
+          .where(inArray(files.id, idBatch)),
+      );
+      if (trashStmts.length > 0) {
+        await db.batch(trashStmts as [typeof trashStmts[0], ...typeof trashStmts]);
+      }
       return c.json({ success: true, data: { affected: ownedIds.length } });
     }
 
@@ -722,7 +1085,12 @@ export function registerFileRoutes(app: AppHono): void {
     }
     if (deletedFiles.length > 0) {
       const deletedIds = deletedFiles.map((f) => f.id);
-      await db.delete(files).where(inArray(files.id, deletedIds));
+      const deleteStmts = chunkIds(deletedIds).map((idBatch) =>
+        db.delete(files).where(inArray(files.id, idBatch)),
+      );
+      if (deleteStmts.length > 0) {
+        await db.batch(deleteStmts as [typeof deleteStmts[0], ...typeof deleteStmts]);
+      }
       await refundAccountQuotas(db, refundCandidates);
       await recordActivity({
         userId,

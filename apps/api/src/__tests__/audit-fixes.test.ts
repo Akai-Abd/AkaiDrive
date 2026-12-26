@@ -202,6 +202,7 @@ describe('Audit fixes verification', () => {
       [accA, accB], // storageAccounts
       [], // reservedBytes initial sum
       [], // routingState
+      [], // routingRules
       [{ totalReserved: 1600 }], // post-insert check on acc-a -> oversubscribed!
       [{ totalReserved: 600 }], // post-insert check on acc-b -> fits!
     ];
@@ -324,6 +325,7 @@ describe('Audit fixes verification', () => {
       [acc], // routing storageAccounts
       [], // routing reservedBytes
       [], // routingState
+      [], // routingRules
       [{ totalReserved: 5 }], // routing post-insert check
       [
         {
@@ -775,6 +777,7 @@ describe('Audit fixes verification', () => {
       [accA, accB], // storageAccounts
       [], // reservedBytes initial sum
       [], // routingState (none -> picks acc-a first)
+      [], // routingRules
       [{ totalReserved: 1500 }], // acc-a oversubscribed!
       [{ totalReserved: 600 }], // acc-b fits!
     ];

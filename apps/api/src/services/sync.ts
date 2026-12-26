@@ -1,12 +1,14 @@
-import { and, eq, lt, ne, or, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { ConflictResolution } from '@akaidrive/shared';
-import { getDb } from '../db/index.js';
+import { scheduleBackground } from '../config/env.js';
+import { getDb, type Database } from '../db/index.js';
 import { files, storageAccounts, syncJobs } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
 import { getFileExtension, splitFileName } from '../lib/validation.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import { isAuthExpiredError } from './google-oauth.js';
 import { getRecycleRetentionDays } from './settings.js';
+import { dispatchWebhookEvent } from './webhooks.js';
 
 const SYNC_LEASE_MS = 10 * 60 * 1000;
 
@@ -34,6 +36,64 @@ export async function recoverStaleSyncs(leaseMs = SYNC_LEASE_MS): Promise<number
   ]);
 
   return staleAccounts.length;
+}
+
+const DEFAULT_SCHEDULED_SYNC_STALE_MS = 60 * 60 * 1000;
+
+export async function runScheduledSyncs(
+  limit = 1,
+  staleMs = DEFAULT_SCHEDULED_SYNC_STALE_MS,
+  db: Database = getDb(),
+): Promise<{ synced: number; skipped: number; failed: number }> {
+  const safeLimit = Math.max(1, limit);
+  const cutoff = new Date(Date.now() - staleMs);
+
+  const candidates = await db
+    .select({
+      id: storageAccounts.id,
+      userId: storageAccounts.userId,
+      isEnabled: storageAccounts.isEnabled,
+      status: storageAccounts.status,
+    })
+    .from(storageAccounts)
+    .where(
+      and(
+        eq(storageAccounts.provider, 'google_drive'),
+        eq(storageAccounts.isEnabled, true),
+        eq(storageAccounts.status, 'connected'),
+        or(isNull(storageAccounts.lastSyncedAt), lt(storageAccounts.lastSyncedAt, cutoff)),
+      ),
+    )
+    .orderBy(sql`${storageAccounts.lastSyncedAt} IS NOT NULL`, asc(storageAccounts.lastSyncedAt))
+    .limit(safeLimit);
+
+  let synced = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const account of candidates) {
+    if (!account.isEnabled || account.status !== 'connected') {
+      skipped += 1;
+      continue;
+    }
+
+    try {
+      const job = await syncStorageAccount(account.id, account.userId);
+      if (job.status === 'completed') {
+        synced += 1;
+      } else {
+        failed += 1;
+      }
+    } catch (err) {
+      failed += 1;
+      console.error(
+        `Scheduled sync failed for account ${account.id}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  return { synced, skipped, failed };
 }
 
 export async function syncStorageAccount(
@@ -107,6 +167,13 @@ export async function syncStorageAccount(
 
     type BatchItem = Parameters<typeof db.batch>[0][number];
     const pendingWrites: BatchItem[] = [];
+    const detectedConflicts: Array<{
+      fileId: string;
+      name: string;
+      providerName: string;
+      providerSizeBytes: number;
+      storageAccountId: string;
+    }> = [];
 
     for (const change of changes) {
       try {
@@ -183,6 +250,7 @@ export async function syncStorageAccount(
                 .update(files)
                 .set({
                   status: 'active',
+                  ...(remote.checksum ? { checksum: remote.checksum } : {}),
                   deletedAt: null,
                   purgeAfterAt: null,
                   updatedAt: new Date(),
@@ -217,6 +285,15 @@ export async function syncStorageAccount(
                 })
                 .where(eq(files.id, existing.id)),
             );
+            if (existing.status !== 'conflict') {
+              detectedConflicts.push({
+                fileId: existing.id,
+                name: existing.name,
+                providerName: remote.name,
+                providerSizeBytes: remote.sizeBytes,
+                storageAccountId: account.id,
+              });
+            }
             changesCount += 1;
           } else if (remoteChanged) {
             const ext = getFileExtension(remote.name);
@@ -249,6 +326,10 @@ export async function syncStorageAccount(
     for (let i = 0; i < pendingWrites.length; i += 50) {
       const chunk = pendingWrites.slice(i, i + 50);
       await db.batch(chunk as unknown as [Parameters<typeof db.batch>[0][0], ...Parameters<typeof db.batch>[0]]);
+    }
+
+    for (const conflict of detectedConflicts) {
+      scheduleBackground(dispatchWebhookEvent(userId, 'sync.conflict', conflict, db));
     }
 
     const now = new Date();

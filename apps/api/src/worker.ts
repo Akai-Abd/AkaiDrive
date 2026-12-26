@@ -1,17 +1,18 @@
-import { and, eq, isNotNull, lt } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, lt, sql } from 'drizzle-orm';
 import { buildApp } from './app.js';
 import { runWithEnv } from './config/env.js';
 import { getDb, runWithDb } from './db/index.js';
-import { files, folders, passwordResetTokens, sessions, storageAccounts } from './db/schema.js';
+import { apiKeys, files, folders, passwordResetTokens, sessions, storageAccounts } from './db/schema.js';
 import { createProviderAdapter } from './providers/factory.js';
 import { getRecycleRetentionDays } from './services/settings.js';
-import { recoverStaleSyncs } from './services/sync.js';
+import { refreshStaleAccountQuotas } from './services/quota-monitor.js';
+import { recoverStaleSyncs, runScheduledSyncs } from './services/sync.js';
 import { cleanupExpiredUploads, reconcileStaleUploads, refundAccountQuotas } from './services/uploads.js';
 import type { WorkerBindings } from './types/hono.js';
 
 const app = buildApp();
 
-async function purgeExpiredRecycleBin(): Promise<void> {
+export async function purgeExpiredRecycleBin(): Promise<void> {
   const db = getDb();
   const now = new Date();
   const expired = await db
@@ -47,7 +48,19 @@ async function purgeExpiredRecycleBin(): Promise<void> {
 
   const retentionDays = await getRecycleRetentionDays(db);
   const folderCutoff = new Date(now.getTime() - retentionDays * 86_400_000);
+  const expiredFolderIdsSubquery = db
+    .select({ id: folders.id })
+    .from(folders)
+    .where(and(isNotNull(folders.deletedAt), lt(folders.deletedAt, folderCutoff)));
   await db.batch([
+    // Clear scoped_folder_id before hard-deleting folders (0002 omitted ON DELETE SET NULL) and revoke any unrevoked pinned key.
+    db
+      .update(apiKeys)
+      .set({
+        scopedFolderId: null,
+        revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now.getTime()})`,
+      })
+      .where(inArray(apiKeys.scopedFolderId, expiredFolderIdsSubquery)),
     db.delete(folders).where(and(isNotNull(folders.deletedAt), lt(folders.deletedAt, folderCutoff))),
     db.delete(sessions).where(lt(sessions.expiresAt, now)),
     db.delete(passwordResetTokens).where(lt(passwordResetTokens.expiresAt, now)),
@@ -90,14 +103,33 @@ export default {
     );
   },
 
-  async scheduled(_controller: ScheduledController, env: WorkerBindings, _ctx: ExecutionContext): Promise<void> {
-    await runWithEnv(toRawEnvRecord(env), () =>
-      runWithDb(env.DB, async () => {
-        await reconcileStaleUploads();
-        await cleanupExpiredUploads();
-        await recoverStaleSyncs();
-        await purgeExpiredRecycleBin();
-      }),
+  async scheduled(_controller: ScheduledController, env: WorkerBindings, ctx: ExecutionContext): Promise<void> {
+    await runWithEnv(
+      toRawEnvRecord(env),
+      () =>
+        runWithDb(env.DB, async () => {
+          await reconcileStaleUploads();
+          await cleanupExpiredUploads();
+          await recoverStaleSyncs();
+          try {
+            await refreshStaleAccountQuotas();
+          } catch (err) {
+            console.error(
+              'Cron quota refresh failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          try {
+            await runScheduledSyncs();
+          } catch (err) {
+            console.error(
+              'Cron background sync failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          await purgeExpiredRecycleBin();
+        }),
+      (promise) => ctx.waitUntil(promise),
     );
   },
 };

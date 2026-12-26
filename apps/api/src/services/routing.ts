@@ -1,7 +1,8 @@
 import type { ProviderStatus, RoutingPolicy } from '@akaidrive/shared';
 import { and, asc, eq, gt, inArray, lt, lte, or, sql } from 'drizzle-orm';
 import { getDb, type Database } from '../db/index.js';
-import { routingState, storageAccounts, uploads } from '../db/schema.js';
+import { routingRules, routingState, storageAccounts, uploads } from '../db/schema.js';
+import { evaluateRoutingRulesPure, loadAncestorFolderIds } from './routing-rules.js';
 
 export interface RoutingCandidate {
   id: string;
@@ -20,10 +21,16 @@ export interface RoutingSelection {
   effectiveAvailableBytes: number | null;
 }
 
+export type RoutingErrorCode =
+  | 'INSUFFICIENT_STORAGE'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'PROVIDER_FAILOVER_ELIGIBLE';
+
 export class RoutingError extends Error {
   constructor(
-    public readonly code: 'INSUFFICIENT_STORAGE' | 'PROVIDER_UNAVAILABLE',
+    public readonly code: RoutingErrorCode,
     message: string,
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -170,6 +177,7 @@ export async function reserveDestinationAndCreateUpload(
     policy: RoutingPolicy;
     minFreeReserveBytes: number;
     manualAccountId?: string | null;
+    excludeAccountIds?: string[];
     idempotencyKey?: string | null;
   },
   db: Database = getDb(),
@@ -250,19 +258,84 @@ export async function reserveDestinationAndCreateUpload(
     createdAt: a.createdAt,
   }));
 
-  const excludedIds = new Set<string>();
+  const excludedIds = new Set<string>(input.manualAccountId ? [] : (input.excludeAccountIds ?? []));
+  let effectivePolicy: RoutingPolicy = input.policy;
+  let preferredAccountId: string | null = null;
+
+  if (!input.manualAccountId) {
+    const enabledRules = await db
+      .select()
+      .from(routingRules)
+      .where(and(eq(routingRules.userId, input.userId), eq(routingRules.isEnabled, true)))
+      .orderBy(asc(routingRules.priority), asc(routingRules.createdAt));
+
+    if (enabledRules.length > 0) {
+      let ancestorFolderIds: string[] = [];
+      if (
+        input.folderId &&
+        enabledRules.some((r) => r.matchFolderId && r.matchFolderId !== input.folderId)
+      ) {
+        ancestorFolderIds = await loadAncestorFolderIds(input.userId, input.folderId, db);
+      }
+
+      const evaluation = evaluateRoutingRulesPure(enabledRules, {
+        folderId: input.folderId,
+        ancestorFolderIds,
+        mimeType: input.mimeType,
+        fileName: input.fileName,
+        sizeBytes: input.expectedSizeBytes,
+      });
+
+      if (evaluation.policyOverride) {
+        effectivePolicy = evaluation.policyOverride;
+      }
+      if (evaluation.targetAccountId) {
+        preferredAccountId = evaluation.targetAccountId;
+      }
+    }
+  }
+
   const maxAttempts = Math.max(1, candidates.length);
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const remainingCandidates = candidates.filter((c) => !excludedIds.has(c.id));
-    const selected = selectDestinationPure(
-      remainingCandidates,
-      input.expectedSizeBytes,
-      input.policy,
-      input.minFreeReserveBytes,
-      rrRow?.lastRoundRobinAccountId ?? null,
-      input.manualAccountId,
-    );
+    let selected: RoutingSelection;
+    let usedPreferredTarget = false;
+
+    if (preferredAccountId && !excludedIds.has(preferredAccountId)) {
+      const preferredCandidate = remainingCandidates.find((c) => c.id === preferredAccountId);
+      if (
+        preferredCandidate &&
+        isCandidateEligible(preferredCandidate, input.expectedSizeBytes, input.minFreeReserveBytes)
+      ) {
+        selected = {
+          accountId: preferredCandidate.id,
+          effectiveAvailableBytes: computeEffectiveAvailable(
+            preferredCandidate,
+            input.minFreeReserveBytes,
+          ),
+        };
+        usedPreferredTarget = true;
+      } else {
+        selected = selectDestinationPure(
+          remainingCandidates,
+          input.expectedSizeBytes,
+          effectivePolicy,
+          input.minFreeReserveBytes,
+          rrRow?.lastRoundRobinAccountId ?? null,
+          input.manualAccountId,
+        );
+      }
+    } else {
+      selected = selectDestinationPure(
+        remainingCandidates,
+        input.expectedSizeBytes,
+        effectivePolicy,
+        input.minFreeReserveBytes,
+        rrRow?.lastRoundRobinAccountId ?? null,
+        input.manualAccountId,
+      );
+    }
 
     const expiresAt = new Date(Date.now() + RESERVATION_TTL_MS);
     const [uploadRow] = await db
@@ -317,7 +390,7 @@ export async function reserveDestinationAndCreateUpload(
       }
     }
 
-    if (input.policy === 'round_robin' && !input.manualAccountId) {
+    if (effectivePolicy === 'round_robin' && !input.manualAccountId && !usedPreferredTarget) {
       await db
         .insert(routingState)
         .values({

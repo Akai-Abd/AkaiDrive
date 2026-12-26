@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   Eye,
   File as FileIcon,
@@ -15,9 +18,11 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  FolderUp,
   Grid,
   List,
   Pencil,
+  RefreshCw,
   Search,
   Share2,
   SlidersHorizontal,
@@ -35,6 +40,7 @@ import {
   CardGridSkeleton,
   DropdownMenu,
   EmptyState,
+  SkeletonBlock,
   TableSkeleton,
 } from '../components/ui';
 import type { DropdownMenuItem } from '../components/ui';
@@ -73,6 +79,40 @@ interface StorageOption {
   isEnabled: boolean;
 }
 
+interface MigrationJobProgress {
+  id: string;
+  fileId: string;
+  fileName?: string;
+  sourceAccountId: string;
+  destinationAccountId: string;
+  status: 'queued' | 'copying' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+  bytesCopied: number;
+  totalBytes: number;
+  errorMessage?: string | null;
+}
+
+interface DuplicateFileEntry {
+  id: string;
+  name: string;
+  folderId: string | null;
+  storageAccountId: string;
+  storageAccountName: string;
+  createdAt: string;
+}
+
+interface DuplicateGroupItem {
+  checksum: string;
+  sizeBytes: number;
+  reclaimableBytes: number;
+  files: DuplicateFileEntry[];
+}
+
+interface DuplicateScanResponse {
+  groups: DuplicateGroupItem[];
+  totalReclaimableBytes: number;
+  duplicateFilesCount: number;
+}
+
 function getFileVisual(mimeType: string, extension: string) {
   const mime = mimeType.toLowerCase();
   const ext = extension.toLowerCase();
@@ -104,6 +144,57 @@ function hasDraggedFiles(event: React.DragEvent): boolean {
   return Array.from(event.dataTransfer.types).includes('Files');
 }
 
+interface DroppedEntryFile {
+  file: File;
+  dirPath: string;
+}
+
+function readAllDirectoryEntries(entry: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> {
+  const reader = entry.createReader();
+  return new Promise((resolve, reject) => {
+    const collected: FileSystemEntry[] = [];
+    const readBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(collected);
+            return;
+          }
+          collected.push(...batch);
+          readBatch();
+        },
+        (err) => reject(err),
+      );
+    };
+    readBatch();
+  });
+}
+
+async function readEntryFiles(
+  entry: FileSystemEntry,
+  parentPath = '',
+): Promise<DroppedEntryFile[]> {
+  if (entry.isFile) {
+    const fileEntry = entry as FileSystemFileEntry;
+    const file = await new Promise<File>((resolve, reject) => {
+      fileEntry.file(resolve, reject);
+    });
+    return [{ file, dirPath: parentPath }];
+  }
+  if (entry.isDirectory) {
+    const dirEntry = entry as FileSystemDirectoryEntry;
+    const nextPath = parentPath ? `${parentPath}/${dirEntry.name}` : dirEntry.name;
+    const children = await readAllDirectoryEntries(dirEntry);
+    const out: DroppedEntryFile[] = [];
+    for (const child of children) {
+      const nested = await readEntryFiles(child, nextPath);
+      out.push(...nested);
+    }
+    return out;
+  }
+  return [];
+}
+
 export function FilesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlQuery = (searchParams.get('q') ?? '').trim();
@@ -133,19 +224,45 @@ export function FilesPage() {
   const [error, setError] = useState('');
   const [dragActive, setDragActive] = useState(false);
 
+  // Duplicates advisor
+  const [showDuplicates, setShowDuplicates] = useState(false);
+  const [duplicateData, setDuplicateData] = useState<DuplicateScanResponse | null>(null);
+  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
+  const [duplicatesError, setDuplicatesError] = useState('');
+  const [keepCopyByGroup, setKeepCopyByGroup] = useState<Record<string, string>>({});
+
   // Modals
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ type: 'file' | 'folder'; id: string; name: string } | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<{ type: 'file' | 'folder' | 'bulk'; id?: string; name: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    type: 'file' | 'folder' | 'bulk' | 'duplicates';
+    id?: string;
+    name: string;
+    fileIds?: string[];
+  } | null>(null);
   const [moveTargetIds, setMoveTargetIds] = useState<string[] | null>(null);
   const [moveDestFolderId, setMoveDestFolderId] = useState<string>('');
   const [moveBusy, setMoveBusy] = useState(false);
   const [moveError, setMoveError] = useState('');
+  const [migrateTargets, setMigrateTargets] = useState<Array<{
+    id: string;
+    name: string;
+    storageAccountId: string;
+  }> | null>(null);
+  const [migrateDestAccountId, setMigrateDestAccountId] = useState('');
+  const [migrateDeleteSource, setMigrateDeleteSource] = useState(true);
+  const [migrateBusy, setMigrateBusy] = useState(false);
+  const [migrateError, setMigrateError] = useState('');
+  const [migrateJobs, setMigrateJobs] = useState<MigrationJobProgress[]>([]);
   const [shareTarget, setShareTarget] = useState<{ type: 'file' | 'folder'; id: string; name: string } | null>(null);
+  const [folderUploadBusy, setFolderUploadBusy] = useState(false);
+  const [zipBusy, setZipBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  const migrateAbortRef = useRef(false);
 
   const filterPanelId = useId();
   const typeFilterId = useId();
@@ -153,6 +270,7 @@ export function FilesPage() {
   const sortSelectId = useId();
   const uploadDestId = useId();
   const moveSelectId = useId();
+  const migrateDestSelectId = useId();
 
   const { enqueueFiles } = useUploads();
   const { toast } = useToast();
@@ -221,6 +339,22 @@ export function FilesPage() {
     }
   }, [currentFolderId, debouncedQuery, typeFilter, accountFilter, sortBy, sortOrder, page]);
 
+  const loadDuplicates = useCallback(async (surfaceError = false) => {
+    setDuplicatesLoading(true);
+    if (surfaceError) setDuplicatesError('');
+    try {
+      const res = await apiRequest<DuplicateScanResponse>('/api/files/duplicates');
+      setDuplicateData(res);
+      setDuplicatesError('');
+    } catch (err) {
+      if (surfaceError) {
+        setDuplicatesError(err instanceof Error ? err.message : 'Failed to load duplicate files');
+      }
+    } finally {
+      setDuplicatesLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadMeta();
   }, [loadMeta]);
@@ -228,6 +362,10 @@ export function FilesPage() {
   useEffect(() => {
     void loadFiles();
   }, [loadFiles]);
+
+  useEffect(() => {
+    void loadDuplicates(false);
+  }, [loadDuplicates]);
 
   // Clipboard paste-to-upload support
   useEffect(() => {
@@ -237,7 +375,10 @@ export function FilesPage() {
         enqueueFiles(pasted, {
           folderId: currentFolderId,
           storageAccountId: manualAccountId || null,
-          onDone: () => void loadFiles(),
+          onDone: () => {
+            void loadFiles();
+            void loadDuplicates(showDuplicates);
+          },
         });
         toast.success(
           `Queued ${pasted.length} pasted file${pasted.length === 1 ? '' : 's'} for upload`,
@@ -246,11 +387,19 @@ export function FilesPage() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [enqueueFiles, currentFolderId, manualAccountId, loadFiles, toast]);
+  }, [enqueueFiles, currentFolderId, manualAccountId, loadFiles, loadDuplicates, showDuplicates, toast]);
 
   const reloadAll = useCallback(async () => {
-    await Promise.all([loadMeta(), loadFiles()]);
-  }, [loadMeta, loadFiles]);
+    await Promise.all([loadMeta(), loadFiles(), loadDuplicates(showDuplicates)]);
+  }, [loadMeta, loadFiles, loadDuplicates, showDuplicates]);
+
+  const toggleDuplicatesView = () => {
+    setShowDuplicates((prev) => {
+      const next = !prev;
+      if (next) void loadDuplicates(true);
+      return next;
+    });
+  };
 
   const folderPathOptions = useMemo(() => buildFolderPathOptions(allFolders), [allFolders]);
 
@@ -331,6 +480,127 @@ export function FilesPage() {
     }
   };
 
+  const openMigrateModal = (targets: Array<{ id: string; name: string; storageAccountId: string }>) => {
+    migrateAbortRef.current = false;
+    setMigrateError('');
+    setMigrateJobs([]);
+    setMigrateDeleteSource(true);
+    setMigrateDestAccountId('');
+    setMigrateTargets(targets);
+  };
+
+  const closeMigrateModal = () => {
+    if (migrateBusy) return;
+    setMigrateTargets(null);
+    setMigrateJobs([]);
+    setMigrateError('');
+  };
+
+  const handleCancelMigration = async () => {
+    migrateAbortRef.current = true;
+    const pending = migrateJobs.filter((j) => j.status === 'queued' || j.status === 'copying');
+    for (const job of pending) {
+      try {
+        await apiRequest(`/api/migrations/${job.id}/cancel`, { method: 'POST' });
+      } catch {
+        // Best-effort cancellation
+      }
+    }
+  };
+
+  const handleMigrateSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!migrateTargets?.length || migrateBusy) return;
+    migrateAbortRef.current = false;
+    setMigrateBusy(true);
+    setMigrateError('');
+    setMigrateJobs([]);
+
+    try {
+      const nameById = new Map(migrateTargets.map((f) => [f.id, f.name]));
+      const created = await apiRequest<MigrationJobProgress[]>('/api/migrations', {
+        method: 'POST',
+        body: JSON.stringify({
+          fileIds: migrateTargets.map((f) => f.id),
+          destinationAccountId: migrateDestAccountId || null,
+          deleteSourceAfterVerify: migrateDeleteSource,
+        }),
+      });
+
+      if (created.length === 0) {
+        toast.info('Selected files already have active migration jobs.');
+        setMigrateTargets(null);
+        return;
+      }
+
+      const working = created.map((j) => ({ ...j, fileName: nameById.get(j.fileId) ?? 'File' }));
+      setMigrateJobs(working);
+
+      let completedCount = 0;
+      let failedCount = 0;
+
+      for (let i = 0; i < working.length; i++) {
+        if (migrateAbortRef.current) break;
+        let current = working[i];
+        while (current.status === 'queued' || current.status === 'copying') {
+          if (migrateAbortRef.current) break;
+          const updated = await apiRequest<MigrationJobProgress>(`/api/migrations/${current.id}/step`, {
+            method: 'POST',
+          });
+          current = { ...updated, fileName: current.fileName };
+          working[i] = current;
+          setMigrateJobs([...working]);
+          if (migrateAbortRef.current && (current.status === 'queued' || current.status === 'copying')) {
+            try {
+              await apiRequest(`/api/migrations/${current.id}/cancel`, { method: 'POST' });
+              current = { ...current, status: 'cancelled' };
+              working[i] = current;
+              setMigrateJobs([...working]);
+            } catch {
+              // Best-effort cancellation after active step settled
+            }
+            break;
+          }
+        }
+        if (current.status === 'completed') completedCount += 1;
+        else if (current.status === 'failed') failedCount += 1;
+      }
+
+      if (migrateAbortRef.current) {
+        for (let i = 0; i < working.length; i++) {
+          if (working[i].status === 'queued' || working[i].status === 'copying') {
+            try {
+              await apiRequest(`/api/migrations/${working[i].id}/cancel`, { method: 'POST' });
+              working[i] = { ...working[i], status: 'cancelled' };
+            } catch {
+              // Best-effort cancellation
+            }
+          }
+        }
+        setMigrateJobs([...working]);
+      }
+
+      await reloadAll();
+
+      if (failedCount > 0) {
+        setMigrateError(
+          `Migrated ${completedCount} of ${working.length} file(s); ${failedCount} failed (source files kept untouched).`,
+        );
+        toast.error(`${failedCount} migration(s) failed. Source files were kept untouched.`);
+      } else if (migrateAbortRef.current) {
+        toast.info(`Migration cancelled (${completedCount} completed).`);
+      } else {
+        toast.success(`Migrated ${completedCount} file${completedCount === 1 ? '' : 's'} successfully.`);
+        setMigrateTargets(null);
+        setMigrateJobs([]);
+      }
+    } catch (err) {
+      setMigrateError(err instanceof Error ? err.message : 'Failed to start file migration');
+    } finally {
+      setMigrateBusy(false);
+    }
+  };
+
   const handleClearFilters = () => {
     setSearchInput('');
     setDebouncedQuery('');
@@ -345,7 +615,126 @@ export function FilesPage() {
     }
   };
 
+  const uploadEntriesWithFolders = useCallback(
+    async (items: DroppedEntryFile[]) => {
+      if (items.length === 0) return;
+      setFolderUploadBusy(true);
+      try {
+        const normalizeDirPath = (raw: string) =>
+          raw
+            .replace(/\\/g, '/')
+            .split('/')
+            .map((seg) => seg.trim())
+            .filter(Boolean)
+            .join('/');
+
+        const uniqueDirs = Array.from(
+          new Set(
+            items
+              .map((item) => normalizeDirPath(item.dirPath))
+              .filter(Boolean),
+          ),
+        );
+
+        const pathToFolderId: Record<string, string> = {};
+        for (let i = 0; i < uniqueDirs.length; i += 200) {
+          const chunk = uniqueDirs.slice(i, i + 200);
+          const res = await apiRequest<{ pathToFolderId: Record<string, string> }>(
+            '/api/folders/ensure-path',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                baseFolderId: currentFolderId,
+                paths: chunk,
+              }),
+            },
+          );
+          Object.assign(pathToFolderId, res.pathToFolderId);
+        }
+
+        const grouped = new Map<string | null, File[]>();
+        for (const item of items) {
+          const normalizedDir = normalizeDirPath(item.dirPath);
+          const targetFolderId = normalizedDir
+            ? (pathToFolderId[normalizedDir] ?? currentFolderId)
+            : currentFolderId;
+          const bucket = grouped.get(targetFolderId) ?? [];
+          bucket.push(item.file);
+          grouped.set(targetFolderId, bucket);
+        }
+
+        for (const [folderId, groupFiles] of grouped.entries()) {
+          enqueueFiles(groupFiles, {
+            folderId,
+            storageAccountId: manualAccountId || null,
+            onDone: () => {
+              void loadFiles();
+              void loadDuplicates(showDuplicates);
+            },
+          });
+        }
+
+        if (uniqueDirs.length > 0) {
+          await loadMeta();
+          await loadFiles();
+        }
+        toast.success(
+          `Queued ${items.length} file${items.length === 1 ? '' : 's'} across ${Math.max(1, uniqueDirs.length)} folder${uniqueDirs.length === 1 ? '' : 's'}`,
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Failed to prepare folder upload');
+      } finally {
+        setFolderUploadBusy(false);
+      }
+    },
+    [currentFolderId, enqueueFiles, manualAccountId, loadFiles, loadDuplicates, loadMeta, showDuplicates, toast],
+  );
+
+  const handleBulkDownloadZip = useCallback(async () => {
+    const fileIds = Array.from(selectedIds);
+    if (fileIds.length === 0 || zipBusy) return;
+    setZipBusy(true);
+    try {
+      const response = await fetch('/api/files/download-zip', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIds }),
+      });
+      if (!response.ok) {
+        let message = `Failed to download ZIP (${response.status})`;
+        try {
+          const errJson = (await response.json()) as { error?: { message?: string } };
+          if (errJson?.error?.message) message = errJson.error.message;
+        } catch {
+          // Keep status message
+        }
+        toast.error(message);
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'akaidrive-files.zip';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to download ZIP');
+    } finally {
+      setZipBusy(false);
+    }
+  }, [selectedIds, zipBusy, toast]);
+
   const buildFolderMenuItems = (folder: FolderItem): DropdownMenuItem[] => [
+    {
+      label: 'Download as ZIP',
+      icon: Download,
+      href: `/api/folders/${folder.id}/download`,
+      onSelect: () => {},
+    },
     {
       label: 'Share',
       icon: Share2,
@@ -390,6 +779,12 @@ export function FilesPage() {
         label: 'Move',
         icon: FolderInput,
         onSelect: () => openMoveModal([file.id], file.folderId || ''),
+      },
+      {
+        label: 'Move to Drive',
+        icon: ArrowLeftRight,
+        onSelect: () =>
+          openMigrateModal([{ id: file.id, name: file.name, storageAccountId: file.storageAccountId }]),
       },
       {
         label: 'Rename',
@@ -442,11 +837,30 @@ export function FilesPage() {
         e.preventDefault();
         dragCounterRef.current = 0;
         setDragActive(false);
+
+        const dataItems = e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+        const entries = dataItems
+          .map((item) => item.webkitGetAsEntry?.() ?? null)
+          .filter((entry): entry is FileSystemEntry => entry !== null);
+        const hasDirectory = entries.some((entry) => entry.isDirectory);
+
+        if (hasDirectory) {
+          void Promise.all(entries.map((entry) => readEntryFiles(entry)))
+            .then((nested) => uploadEntriesWithFolders(nested.flat()))
+            .catch((err) => {
+              toast.error(err instanceof Error ? err.message : 'Failed to read dropped folder');
+            });
+          return;
+        }
+
         if (e.dataTransfer.files?.length) {
           enqueueFiles(e.dataTransfer.files, {
             folderId: currentFolderId,
             storageAccountId: manualAccountId || null,
-            onDone: () => void loadFiles(),
+            onDone: () => {
+              void loadFiles();
+              void loadDuplicates(showDuplicates);
+            },
           });
         }
       }}
@@ -471,10 +885,11 @@ export function FilesPage() {
           <button
             type="button"
             onClick={() => {
+              setShowDuplicates(false);
               setCurrentFolderId(null);
               setPage(1);
             }}
-            aria-current={currentFolderId === null ? 'page' : undefined}
+            aria-current={!showDuplicates && currentFolderId === null ? 'page' : undefined}
             className="text-lg sm:text-xl font-bold tracking-tight text-zinc-900 dark:text-zinc-100 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors cursor-pointer"
           >
             My Files
@@ -487,10 +902,11 @@ export function FilesPage() {
                 <button
                   type="button"
                   onClick={() => {
+                    setShowDuplicates(false);
                     setCurrentFolderId(b.id);
                     setPage(1);
                   }}
-                  aria-current={isCurrent ? 'page' : undefined}
+                  aria-current={!showDuplicates && isCurrent ? 'page' : undefined}
                   className="font-semibold text-zinc-700 dark:text-zinc-200 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors truncate max-w-[180px] sm:max-w-none cursor-pointer"
                 >
                   {b.name}
@@ -507,6 +923,34 @@ export function FilesPage() {
           </Button>
 
           <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+            onChange={(e) => {
+              const selected = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = '';
+              if (selected.length === 0) return;
+              const items: DroppedEntryFile[] = selected.map((file) => {
+                const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+                const parts = rel.split('/');
+                const dirPath = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+                return { file, dirPath };
+              });
+              void uploadEntriesWithFolders(items);
+            }}
+          />
+          <Button
+            variant="secondary"
+            loading={folderUploadBusy}
+            onClick={() => folderInputRef.current?.click()}
+          >
+            <FolderUp className="w-4 h-4 text-cyan-500 shrink-0" aria-hidden="true" />
+            <span>Upload Folder</span>
+          </Button>
+
+          <input
             ref={fileInputRef}
             type="file"
             multiple
@@ -516,13 +960,20 @@ export function FilesPage() {
                 enqueueFiles(e.target.files, {
                   folderId: currentFolderId,
                   storageAccountId: manualAccountId || null,
-                  onDone: () => void loadFiles(),
+                  onDone: () => {
+                    void loadFiles();
+                    void loadDuplicates(showDuplicates);
+                  },
                 });
                 e.target.value = '';
               }
             }}
           />
-          <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
+          <Button
+            variant="primary"
+            className="col-span-2 sm:col-span-1"
+            onClick={() => fileInputRef.current?.click()}
+          >
             <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Upload</span>
           </Button>
@@ -544,19 +995,45 @@ export function FilesPage() {
             />
           </div>
 
-          <div className="flex items-center justify-between gap-2 sm:shrink-0">
+          <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:shrink-0">
             <button
               type="button"
               onClick={() => setMobileFiltersOpen((prev) => !prev)}
               aria-expanded={mobileFiltersOpen}
               aria-controls={filterPanelId}
-              className="sm:hidden inline-flex flex-1 min-h-[40px] items-center justify-center gap-2 rounded-xl border border-zinc-200 bg-white/90 px-3 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-white/10 dark:bg-zinc-900/80 dark:text-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
+              className="sm:hidden inline-flex flex-1 min-h-[40px] items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-white/90 px-2.5 text-xs font-semibold text-zinc-700 transition-colors hover:bg-zinc-100 dark:border-white/10 dark:bg-zinc-900/80 dark:text-zinc-200 dark:hover:bg-zinc-800 cursor-pointer"
             >
               <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span>Filters &amp; Upload Options</span>
+              <span>Filters</span>
               {activeOptionCount > 0 && (
                 <Badge tone="indigo" className="px-1.5 py-0 text-[10px]">
                   {activeOptionCount}
+                </Badge>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleDuplicatesView}
+              aria-pressed={showDuplicates}
+              className={`inline-flex min-h-[40px] sm:min-h-0 sm:py-1.5 items-center justify-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                showDuplicates
+                  ? 'border-indigo-500/60 bg-indigo-600 text-white shadow-xs'
+                  : 'border-zinc-200 bg-white/90 text-zinc-700 hover:bg-zinc-100 dark:border-white/10 dark:bg-zinc-900/80 dark:text-zinc-200 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <Copy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Duplicates</span>
+              {duplicateData && duplicateData.totalReclaimableBytes > 0 && (
+                <Badge
+                  tone={showDuplicates ? 'neutral' : 'warning'}
+                  className={
+                    showDuplicates
+                      ? 'px-1.5 py-0 text-[10px] tabular-nums border-white/30 bg-white/20 text-white dark:border-white/25 dark:bg-white/15 dark:text-white'
+                      : 'px-1.5 py-0 text-[10px] tabular-nums'
+                  }
+                >
+                  {formatBytes(duplicateData.totalReclaimableBytes)}
                 </Badge>
               )}
             </button>
@@ -592,6 +1069,7 @@ export function FilesPage() {
           </div>
         </div>
 
+        {!showDuplicates && (
         <div
           id={filterPanelId}
           className={`${
@@ -694,7 +1172,216 @@ export function FilesPage() {
             </select>
           </div>
         </div>
+        )}
       </div>
+
+      {showDuplicates ? (
+        <section aria-label="Duplicate files advisor" className="space-y-4">
+          <div
+            aria-live="polite"
+            className="surface-card rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                  Duplicate Advisor
+                </h2>
+                {duplicateData && (
+                  <Badge
+                    tone={duplicateData.totalReclaimableBytes > 0 ? 'warning' : 'success'}
+                    className="tabular-nums"
+                  >
+                    {duplicateData.totalReclaimableBytes > 0
+                      ? `${formatBytes(duplicateData.totalReclaimableBytes)} reclaimable`
+                      : '0 B reclaimable'}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 tabular-nums">
+                {duplicateData
+                  ? `${duplicateData.groups.length} group${duplicateData.groups.length === 1 ? '' : 's'} · ${duplicateData.duplicateFilesCount} redundant cop${duplicateData.duplicateFilesCount === 1 ? 'y' : 'ies'} matched by Drive checksum and size`
+                  : 'Scanning active files across all connected Google Drive accounts.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void loadDuplicates(true)}
+                disabled={duplicatesLoading}
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${duplicatesLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Refresh</span>
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setShowDuplicates(false)}>
+                Back to files
+              </Button>
+            </div>
+          </div>
+
+          {duplicatesError && (
+            <Alert
+              tone="error"
+              action={
+                <Button variant="secondary" size="sm" onClick={() => void loadDuplicates(true)}>
+                  Retry
+                </Button>
+              }
+            >
+              {duplicatesError}
+            </Alert>
+          )}
+
+          {duplicatesLoading && !duplicateData ? (
+            <div className="space-y-3">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="surface-card rounded-2xl p-4 space-y-3">
+                  <SkeletonBlock className="h-5 w-48" />
+                  <SkeletonBlock className="h-10 w-full" />
+                  <SkeletonBlock className="h-10 w-full" />
+                </div>
+              ))}
+            </div>
+          ) : duplicateData && duplicateData.groups.length === 0 ? (
+            <EmptyState
+              icon={CheckCircle2}
+              title="No duplicate files found"
+              description="Active files are grouped when they share the same Google Drive checksum and size."
+              action={
+                <Button variant="secondary" onClick={() => setShowDuplicates(false)}>
+                  Back to files
+                </Button>
+              }
+            />
+          ) : (
+            <div className="space-y-3">
+              {(duplicateData?.groups ?? []).map((group) => {
+                const groupKey = `${group.checksum}:${group.sizeBytes}`;
+                const selectedKeepId = group.files.some((f) => f.id === keepCopyByGroup[groupKey])
+                  ? keepCopyByGroup[groupKey]
+                  : group.files[0]?.id;
+                const keptFile = group.files.find((f) => f.id === selectedKeepId) ?? group.files[0];
+                const redundantIds = keptFile
+                  ? group.files.filter((f) => f.id !== keptFile.id).map((f) => f.id)
+                  : [];
+                const canDeleteRedundant =
+                  Boolean(keptFile) && redundantIds.length > 0 && redundantIds.length < group.files.length;
+
+                return (
+                  <div key={groupKey} className="surface-card rounded-2xl p-4 space-y-3 min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 truncate">
+                          {keptFile?.name ?? 'Duplicate group'}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span title={group.checksum}>
+                            <Badge tone="neutral" className="font-mono text-[11px]">
+                              {group.checksum.slice(0, 8)}
+                            </Badge>
+                          </span>
+                          <Badge tone="neutral" className="tabular-nums text-[11px]">
+                            {formatBytes(group.sizeBytes)} each
+                          </Badge>
+                          <Badge
+                            tone={group.reclaimableBytes > 0 ? 'warning' : 'neutral'}
+                            className="tabular-nums text-[11px]"
+                          >
+                            Reclaim {formatBytes(group.reclaimableBytes)}
+                          </Badge>
+                        </div>
+                      </div>
+
+                      <Button
+                        variant="outline-danger"
+                        size="sm"
+                        disabled={!canDeleteRedundant}
+                        onClick={() => {
+                          if (!canDeleteRedundant || !keptFile) return;
+                          setDeleteTarget({
+                            type: 'duplicates',
+                            fileIds: redundantIds,
+                            name: `${redundantIds.length} redundant cop${redundantIds.length === 1 ? 'y' : 'ies'} (keeping "${keptFile.name}" on ${keptFile.storageAccountName})`,
+                          });
+                        }}
+                        className="w-full sm:w-auto shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Delete redundant copies ({redundantIds.length})</span>
+                      </Button>
+                    </div>
+
+                    <fieldset className="divide-y divide-zinc-200/70 dark:divide-white/[0.06] border-t border-zinc-200/70 dark:border-white/[0.06]">
+                      <legend className="sr-only">
+                        Select one copy to keep for checksum {group.checksum.slice(0, 8)}
+                      </legend>
+                      {group.files.map((file, index) => {
+                        const isKept = keptFile?.id === file.id;
+                        const createdDate = new Date(file.createdAt);
+                        return (
+                          <label
+                            key={file.id}
+                            className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 py-2.5 px-2 -mx-2 rounded-lg transition-colors cursor-pointer ${
+                              isKept
+                                ? 'bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08]'
+                                : 'hover:bg-zinc-100/70 dark:hover:bg-white/[0.03]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="radio"
+                                name={`keep-group-${groupKey}`}
+                                checked={isKept}
+                                onChange={() =>
+                                  setKeepCopyByGroup((prev) => ({
+                                    ...prev,
+                                    [groupKey]: file.id,
+                                  }))
+                                }
+                                aria-label={`Keep ${file.name} on ${file.storageAccountName}`}
+                                className="w-4 h-4 accent-indigo-600 shrink-0 cursor-pointer"
+                              />
+                              <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                                {file.name}
+                              </span>
+                              {index === 0 && (
+                                <Badge tone="indigo" className="px-1.5 py-0 text-[10px] shrink-0">
+                                  Oldest
+                                </Badge>
+                              )}
+                              {isKept && (
+                                <Badge tone="success" className="px-1.5 py-0 text-[10px] shrink-0">
+                                  Keep
+                                </Badge>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pl-6 sm:pl-0 shrink-0">
+                              <Badge tone="neutral" className="text-[11px] max-w-[180px] truncate">
+                                {file.storageAccountName}
+                              </Badge>
+                              <span
+                                className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap"
+                                title={createdDate.toLocaleString()}
+                              >
+                                {createdDate.toLocaleDateString()}
+                              </span>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </fieldset>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : (
+      <>
 
       {error && (
         <Alert
@@ -719,10 +1406,33 @@ export function FilesPage() {
             <Button
               variant="secondary"
               size="sm"
+              loading={zipBusy}
+              onClick={() => void handleBulkDownloadZip()}
+            >
+              <Download className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
+              <span>Download as ZIP</span>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => openMoveModal(Array.from(selectedIds), currentFolderId || '')}
             >
               <FolderInput className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
               <span>Move</span>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                openMigrateModal(
+                  files
+                    .filter((f) => selectedIds.has(f.id))
+                    .map((f) => ({ id: f.id, name: f.name, storageAccountId: f.storageAccountId })),
+                )
+              }
+            >
+              <ArrowLeftRight className="w-4 h-4 text-cyan-500 shrink-0" aria-hidden="true" />
+              <span>Move to Drive</span>
             </Button>
             <Button
               variant="outline-danger"
@@ -1031,6 +1741,8 @@ export function FilesPage() {
           </div>
         </div>
       )}
+      </>
+      )}
 
       {/* Modals */}
       <FilePreviewModal
@@ -1087,13 +1799,31 @@ export function FilesPage() {
       <ConfirmModal
         open={Boolean(deleteTarget)}
         title="Move to Recycle Bin"
-        message={`Move "${deleteTarget?.name}" to the Recycle Bin?`}
+        message={
+          deleteTarget?.type === 'duplicates'
+            ? `Move ${deleteTarget.name} to the Recycle Bin?`
+            : `Move "${deleteTarget?.name}" to the Recycle Bin?`
+        }
         confirmLabel="Move to Bin"
         danger
         onClose={() => setDeleteTarget(null)}
         onConfirm={async () => {
           if (!deleteTarget) return;
-          if (deleteTarget.type === 'bulk') {
+          if (deleteTarget.type === 'duplicates') {
+            const ids = deleteTarget.fileIds ?? [];
+            if (ids.length === 0) {
+              throw new Error('No redundant copies selected to delete');
+            }
+            for (let i = 0; i < ids.length; i += 200) {
+              await apiRequest('/api/files/bulk', {
+                method: 'POST',
+                body: JSON.stringify({ action: 'delete', fileIds: ids.slice(i, i + 200) }),
+              });
+            }
+            toast.success(
+              `Moved ${ids.length} redundant cop${ids.length === 1 ? 'y' : 'ies'} to Recycle Bin`,
+            );
+          } else if (deleteTarget.type === 'bulk') {
             await apiRequest('/api/files/bulk', {
               method: 'POST',
               body: JSON.stringify({ action: 'delete', fileIds: Array.from(selectedIds) }),
@@ -1148,6 +1878,171 @@ export function FilesPage() {
               {moveBusy ? 'Moving...' : 'Move Here'}
             </Button>
           </div>
+        </form>
+      </Modal>
+      <Modal
+        open={Boolean(migrateTargets)}
+        onClose={closeMigrateModal}
+        title={
+          migrateTargets?.length === 1
+            ? `Move "${migrateTargets[0].name}" to Drive`
+            : `Move ${migrateTargets?.length ?? 0} File(s) to Drive`
+        }
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={(e) => void handleMigrateSubmit(e)} className="space-y-4">
+          {migrateError && <Alert tone="error">{migrateError}</Alert>}
+          {migrateJobs.length === 0 ? (
+            <>
+              <div>
+                <label
+                  htmlFor={migrateDestSelectId}
+                  className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1.5"
+                >
+                  Destination Google Drive
+                </label>
+                <select
+                  id={migrateDestSelectId}
+                  value={migrateDestAccountId}
+                  onChange={(e) => setMigrateDestAccountId(e.target.value)}
+                  disabled={migrateBusy}
+                  className="input-field py-2.5 min-h-[40px]"
+                >
+                  <option value="">Auto-route (best available)</option>
+                  {connectedAccounts
+                    .filter((acc) =>
+                      migrateTargets?.length === 1
+                        ? acc.id !== migrateTargets[0].storageAccountId
+                        : true,
+                    )
+                    .map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.displayName}
+                      </option>
+                    ))}
+                </select>
+                {connectedAccounts.length < 2 && (
+                  <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">
+                    Connect at least two enabled Google Drives to migrate files between accounts.
+                  </p>
+                )}
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={migrateDeleteSource}
+                  onChange={(e) => setMigrateDeleteSource(e.target.checked)}
+                  disabled={migrateBusy}
+                  className="mt-0.5 w-4 h-4 accent-indigo-600"
+                />
+                <span>
+                  Delete source copy after size/checksum verification and atomic database swap.
+                </span>
+              </label>
+
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={closeMigrateModal} disabled={migrateBusy}>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  loading={migrateBusy}
+                  disabled={connectedAccounts.length < 2}
+                >
+                  {migrateBusy ? 'Starting...' : 'Start Migration'}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-3" aria-live="polite">
+              {(() => {
+                const totalBytes = migrateJobs.reduce((sum, j) => sum + j.totalBytes, 0);
+                const copiedBytes = migrateJobs.reduce(
+                  (sum, j) => sum + (j.status === 'completed' ? j.totalBytes : j.bytesCopied),
+                  0,
+                );
+                const doneCount = migrateJobs.filter((j) =>
+                  ['completed', 'failed', 'cancelled'].includes(j.status),
+                ).length;
+                const pct =
+                  totalBytes > 0
+                    ? Math.min(100, Math.round((copiedBytes / totalBytes) * 100))
+                    : migrateJobs.length > 0
+                      ? Math.round((doneCount / migrateJobs.length) * 100)
+                      : 0;
+                return (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-zinc-600 dark:text-zinc-400 tabular-nums">
+                      <span>
+                        {doneCount} / {migrateJobs.length} files
+                      </span>
+                      <span>
+                        {formatBytes(copiedBytes)} / {formatBytes(totalBytes)} ({pct}%)
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-valuenow={pct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label="Migration progress"
+                      className="h-2 rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden"
+                    >
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="max-h-48 overflow-y-auto divide-y divide-zinc-200/70 dark:divide-white/[0.06] text-xs">
+                {migrateJobs.map((job) => (
+                  <div key={job.id} className="py-2 space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-zinc-900 dark:text-zinc-100">
+                        {job.fileName ?? 'File'}
+                      </span>
+                      <Badge
+                        tone={
+                          job.status === 'completed'
+                            ? 'success'
+                            : job.status === 'failed'
+                              ? 'danger'
+                              : job.status === 'cancelled'
+                                ? 'neutral'
+                                : 'indigo'
+                        }
+                        className="capitalize shrink-0"
+                      >
+                        {job.status}
+                      </Badge>
+                    </div>
+                    {job.errorMessage && (
+                      <div className="text-[11px] text-rose-600 dark:text-rose-400 break-words">
+                        {job.errorMessage}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex justify-end gap-2">
+                {migrateBusy ? (
+                  <Button variant="outline-danger" onClick={() => void handleCancelMigration()}>
+                    Cancel
+                  </Button>
+                ) : (
+                  <Button variant="primary" onClick={closeMigrateModal}>
+                    Done
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
         </form>
       </Modal>
     </div>

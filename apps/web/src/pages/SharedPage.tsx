@@ -40,6 +40,13 @@ interface ShareRow {
   tokenPrefix: string;
   hasPassword: boolean;
   allowDownload: boolean;
+  mode: 'view' | 'upload';
+  maxFileSizeBytes: number | null;
+  maxTotalBytes: number | null;
+  uploadedTotalBytes: number;
+  maxDownloads: number | null;
+  accessCount: number;
+  lastAccessedAt: string | null;
   expiresAt: string | null;
   isActive: boolean;
   createdAt: string;
@@ -88,7 +95,7 @@ export function SharedPage() {
   const [folderTrail, setFolderTrail] = useState<FolderCrumb[]>([]);
   const [browsingLoading, setBrowsingLoading] = useState(false);
   const [browseData, setBrowseData] = useState<SharedBrowseData | null>(null);
-  const [newToken, setNewToken] = useState<{ id: string; token: string } | null>(null);
+  const [newToken, setNewToken] = useState<{ id: string; token: string; mode: 'view' | 'upload' } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyActions, setBusyActions] = useState<Record<string, RowBusyAction>>({});
   const [preview, setPreview] = useState<{
@@ -231,7 +238,7 @@ export function SharedPage() {
 
   const handleCopyNewToken = async () => {
     if (!newToken) return;
-    const url = `${window.location.origin}/s/${newToken.token}`;
+    const url = `${window.location.origin}/${newToken.mode === 'upload' ? 'r' : 's'}/${newToken.token}`;
     const copied = await copyToClipboard(url);
     if (copied) {
       setCopiedId(newToken.id);
@@ -253,7 +260,7 @@ export function SharedPage() {
         method: 'POST',
       });
       setCopiedId((prev) => (prev === share.id ? null : prev));
-      setNewToken({ id: share.id, token: res.token });
+      setNewToken({ id: share.id, token: res.token, mode: share.mode });
       toast.success(`New link generated for "${share.targetName}".`);
       await load();
     } catch (err) {
@@ -459,7 +466,7 @@ export function SharedPage() {
           <div className="space-y-1 text-xs">
             <div className="font-semibold">New link generated — copy it now:</div>
             <code className="block break-all font-mono">
-              {`${window.location.origin}/s/${newToken.token}`}
+              {`${window.location.origin}/${newToken.mode === 'upload' ? 'r' : 's'}/${newToken.token}`}
             </code>
           </div>
         </Alert>
@@ -795,7 +802,7 @@ export function SharedPage() {
           aria-labelledby="shared-tab-links"
         >
           {loading ? (
-            <TableSkeleton rows={5} cols={5} />
+            <TableSkeleton rows={5} cols={6} />
           ) : shares.length === 0 ? (
             <EmptyState
               icon={Link2}
@@ -810,6 +817,7 @@ export function SharedPage() {
                     <th className="p-3">Target</th>
                     <th className="hidden p-3 md:table-cell">Token Prefix</th>
                     <th className="hidden p-3 md:table-cell">Security</th>
+                    <th className="hidden p-3 lg:table-cell">Usage</th>
                     <th className="hidden p-3 sm:table-cell">Status</th>
                     <th className="p-3 text-right">Actions</th>
                   </tr>
@@ -817,22 +825,33 @@ export function SharedPage() {
                 <tbody className="divide-y divide-zinc-200/70 dark:divide-white/5">
                   {shares.map((s) => {
                     const rowBusy = busyActions[s.id];
+                    const isUpload = s.mode === 'upload';
+                    const usageSummary = isUpload
+                      ? `${formatBytes(s.uploadedTotalBytes)}${s.maxTotalBytes !== null ? ` / ${formatBytes(s.maxTotalBytes)}` : ''}`
+                      : `${s.accessCount}${s.maxDownloads !== null ? ` / ${s.maxDownloads}` : ''} downloads`;
                     return (
                       <tr
                         key={s.id}
                         className="transition-colors hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]"
                       >
                         <td className="min-w-0 p-3 font-medium">
-                          <div className="break-words text-zinc-900 dark:text-zinc-100">
-                            {s.targetName}{' '}
+                          <div className="flex flex-wrap items-center gap-1.5 break-words text-zinc-900 dark:text-zinc-100">
+                            <span>{s.targetName}</span>
                             <span className="text-xs font-normal text-zinc-500 dark:text-zinc-400">
                               ({s.targetType})
                             </span>
+                            <Badge tone={isUpload ? 'indigo' : 'neutral'}>
+                              {isUpload ? 'Drop-Zone' : 'View'}
+                            </Badge>
                           </div>
-                          <div className="mt-0.5 text-xs font-normal text-zinc-500 dark:text-zinc-400 md:hidden">
-                            <span className="font-mono">{s.tokenPrefix}...</span> ·{' '}
-                            {s.hasPassword ? 'Password' : 'Open'} ·{' '}
-                            {s.allowDownload ? 'Downloadable' : 'View only'}
+                          <div className="mt-0.5 text-xs font-normal text-zinc-500 dark:text-zinc-400 lg:hidden">
+                            <span className="md:hidden">
+                              <span className="font-mono">{s.tokenPrefix}...</span> ·{' '}
+                              {s.hasPassword ? 'Password' : 'Open'} ·{' '}
+                              {isUpload ? 'Upload only' : s.allowDownload ? 'Downloadable' : 'View only'} ·{' '}
+                            </span>
+                            <span>{usageSummary}</span>
+                            {s.lastAccessedAt ? ` · Last used ${formatRelativeTime(s.lastAccessedAt)}` : ''}
                             <span className="sm:hidden"> · {s.isActive ? 'Active' : 'Paused'}</span>
                           </div>
                         </td>
@@ -841,8 +860,22 @@ export function SharedPage() {
                         </td>
                         <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 md:table-cell">
                           {s.hasPassword ? 'Password' : 'Open'} ·{' '}
-                          {s.allowDownload ? 'Downloadable' : 'View only'}
+                          {isUpload
+                            ? `Upload only${s.maxFileSizeBytes !== null ? ` (max ${formatBytes(s.maxFileSizeBytes)})` : ''}`
+                            : s.allowDownload
+                              ? 'Downloadable'
+                              : 'View only'}
                           {s.expiresAt ? ` · Expires ${formatRelativeTime(s.expiresAt)}` : ''}
+                        </td>
+                        <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 lg:table-cell">
+                          <div className="font-medium tabular-nums text-zinc-700 dark:text-zinc-200">
+                            {usageSummary}
+                          </div>
+                          <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {s.lastAccessedAt
+                              ? `Last used ${formatRelativeTime(s.lastAccessedAt)}`
+                              : 'Never accessed'}
+                          </div>
                         </td>
                         <td className="hidden p-3 sm:table-cell">
                           <Badge tone={s.isActive ? 'success' : 'neutral'} dot>

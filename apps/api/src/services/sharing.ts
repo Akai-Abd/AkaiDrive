@@ -1,9 +1,14 @@
-import { and, eq, isNotNull, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
 import { getEnv } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
-import { files, folders, permissions, shares } from '../db/schema.js';
+import { files, folders, permissions, shares, storageAccounts } from '../db/schema.js';
 import { bytesToBase64Url, sha256Hex, timingSafeEqualBytes } from '../lib/crypto.js';
+import {
+  MAX_ZIP_FILES,
+  MAX_ZIP_TOTAL_BYTES,
+  sanitizeZipPathSegment,
+} from '../lib/zip-stream.js';
 import type { DownloadResult } from '../providers/types.js';
 
 const UNSAFE_INLINE_MIMES = new Set([
@@ -130,53 +135,50 @@ export async function getUserAccessForFolder(
     return { folder, access: { role: 'owner', allowDownload: true, allowDelete: true } };
   }
 
-  // shortcut: loads active owner folders + user folder permissions once; switch to a SQLite WITH RECURSIVE CTE if accounts exceed ~10k folders.
-  const userPerms = await db
-    .select({
-      folderId: permissions.folderId,
-      role: permissions.role,
-      allowDownload: permissions.allowDownload,
-      allowDelete: permissions.allowDelete,
-    })
-    .from(permissions)
-    .where(and(eq(permissions.granteeUserId, userId), isNotNull(permissions.folderId)));
+  const rows = await db.all<{
+    role: 'viewer' | 'editor';
+    allowDownload: number | boolean;
+    allowDelete: number | boolean;
+  }>(sql`
+    WITH RECURSIVE ancestors(id, parent_id, depth, visited) AS (
+      SELECT ${folder.id}, ${folder.parentId}, 0, ',' || ${folder.id} || ','
+      UNION ALL
+      SELECT f.id, f.parent_id, a.depth + 1, a.visited || f.id || ','
+      FROM folders f
+      INNER JOIN ancestors a ON f.id = a.parent_id
+      WHERE a.parent_id IS NOT NULL
+        AND a.depth < 31
+        AND f.user_id = ${folder.userId}
+        AND f.deleted_at IS NULL
+        AND instr(a.visited, ',' || f.id || ',') = 0
+    )
+    SELECT
+      p.role AS role,
+      p.allow_download AS allowDownload,
+      p.allow_delete AS allowDelete
+    FROM ancestors a
+    INNER JOIN permissions p ON p.folder_id = a.id
+    WHERE p.grantee_user_id = ${userId}
+    ORDER BY
+      a.depth ASC,
+      CASE WHEN p.role = 'editor' THEN 0 ELSE 1 END ASC,
+      p.allow_delete DESC,
+      p.allow_download DESC
+    LIMIT 1
+  `);
 
-  if (userPerms.length === 0) return null;
+  const match = rows[0];
+  if (!match) return null;
 
-  const permByFolderId = new Map(userPerms.filter((p) => p.folderId).map((p) => [p.folderId!, p]));
-  const ownerFolders = await db
-    .select({ id: folders.id, parentId: folders.parentId })
-    .from(folders)
-    .where(and(eq(folders.userId, folder.userId), isNull(folders.deletedAt)));
-  const folderMap = new Map(ownerFolders.map((f) => [f.id, f]));
-
-  // Walk up ancestor IDs in memory (depth-capped to avoid cycles) and match closest folder permission
-  const chainIds: string[] = [folder.id];
-  let parentId = folder.parentId;
-  const seen = new Set<string>(chainIds);
-  while (parentId && chainIds.length < 32 && !seen.has(parentId)) {
-    seen.add(parentId);
-    const parent = folderMap.get(parentId);
-    if (!parent) break;
-    chainIds.push(parent.id);
-    parentId = parent.parentId;
-  }
-
-  for (const id of chainIds) {
-    const match = permByFolderId.get(id);
-    if (match) {
-      return {
-        folder,
-        access: {
-          role: match.role,
-          allowDownload: match.role === 'editor' ? true : match.allowDownload,
-          allowDelete: match.role === 'editor' ? match.allowDelete : false,
-        },
-      };
-    }
-  }
-
-  return null;
+  const role = match.role === 'editor' ? 'editor' : 'viewer';
+  return {
+    folder,
+    access: {
+      role,
+      allowDownload: role === 'editor' ? true : Boolean(match.allowDownload),
+      allowDelete: role === 'editor' ? Boolean(match.allowDelete) : false,
+    },
+  };
 }
 
 export async function getUserAccessForFile(
@@ -247,4 +249,219 @@ export async function findActiveShareByRawToken(rawToken: string, db: Database =
   if (!share || !share.isActive) return null;
   if (share.expiresAt && share.expiresAt <= new Date()) return null;
   return share;
+}
+
+export async function touchShareAccess(shareId: string, db: Database = getDb()): Promise<void> {
+  await db.update(shares).set({ lastAccessedAt: new Date() }).where(eq(shares.id, shareId));
+}
+
+export async function consumeShareDownload(
+  shareId: string,
+  enforceLimit: boolean,
+  db: Database = getDb(),
+): Promise<boolean> {
+  const now = new Date();
+  const whereClause = enforceLimit
+    ? and(
+        eq(shares.id, shareId),
+        eq(shares.isActive, true),
+        or(isNull(shares.maxDownloads), lt(shares.accessCount, shares.maxDownloads)),
+      )
+    : and(eq(shares.id, shareId), eq(shares.isActive, true));
+  const [updated] = await db
+    .update(shares)
+    .set({
+      accessCount: sql`${shares.accessCount} + 1`,
+      lastAccessedAt: now,
+    })
+    .where(whereClause)
+    .returning({ id: shares.id });
+  return Boolean(updated);
+}
+
+export async function refundShareDownload(shareId: string, db: Database = getDb()): Promise<void> {
+  await db
+    .update(shares)
+    .set({
+      accessCount: sql`max(0, ${shares.accessCount} - 1)`,
+    })
+    .where(eq(shares.id, shareId));
+}
+
+export async function reserveShareUploadBudget(
+  shareId: string,
+  bytes: number,
+  db: Database = getDb(),
+): Promise<boolean> {
+  const now = new Date();
+  const [reserved] = await db
+    .update(shares)
+    .set({
+      uploadedTotalBytes: sql`${shares.uploadedTotalBytes} + ${bytes}`,
+      lastAccessedAt: now,
+    })
+    .where(
+      and(
+        eq(shares.id, shareId),
+        eq(shares.isActive, true),
+        eq(shares.mode, 'upload'),
+        or(
+          isNull(shares.maxTotalBytes),
+          sql`${shares.uploadedTotalBytes} + ${bytes} <= ${shares.maxTotalBytes}`,
+        ),
+      ),
+    )
+    .returning({ id: shares.id });
+  return Boolean(reserved);
+}
+
+export async function refundShareUploadBudget(
+  shareId: string,
+  bytes: number,
+  db: Database = getDb(),
+): Promise<void> {
+  if (bytes <= 0) return;
+  await db
+    .update(shares)
+    .set({
+      uploadedTotalBytes: sql`max(0, ${shares.uploadedTotalBytes} - ${bytes})`,
+    })
+    .where(eq(shares.id, shareId));
+}
+
+export const D1_IN_CHUNK_SIZE = 50;
+
+export function chunkIds<T>(ids: T[], size = D1_IN_CHUNK_SIZE): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    chunks.push(ids.slice(i, i + size));
+  }
+  return chunks;
+}
+
+export interface ZipPlanItem {
+  entryPath: string;
+  file: typeof files.$inferSelect;
+  account: typeof storageAccounts.$inferSelect;
+}
+
+export interface ZipPlanError {
+  status: 409 | 413;
+  code: 'PROVIDER_UNAVAILABLE' | 'ZIP_LIMIT_EXCEEDED';
+  message: string;
+}
+
+export async function validateAndHydrateZipItems(
+  entries: Array<{ entryPath: string; file: typeof files.$inferSelect }>,
+  db: Database = getDb(),
+): Promise<{ items: ZipPlanItem[]; totalBytes: number } | { error: ZipPlanError }> {
+  if (entries.length > MAX_ZIP_FILES) {
+    return {
+      error: {
+        status: 413,
+        code: 'ZIP_LIMIT_EXCEEDED',
+        message: `Archive exceeds maximum of ${MAX_ZIP_FILES} files`,
+      },
+    };
+  }
+
+  let totalBytes = 0;
+  for (const entry of entries) {
+    totalBytes += Math.max(0, entry.file.sizeBytes);
+    if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+      return {
+        error: {
+          status: 413,
+          code: 'ZIP_LIMIT_EXCEEDED',
+          message: `Archive exceeds maximum size of ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MiB`,
+        },
+      };
+    }
+  }
+
+  const accountIds = Array.from(new Set(entries.map((e) => e.file.storageAccountId)));
+  const accountMap = new Map<string, typeof storageAccounts.$inferSelect>();
+  for (const idBatch of chunkIds(accountIds)) {
+    const accountRows = await db
+      .select()
+      .from(storageAccounts)
+      .where(inArray(storageAccounts.id, idBatch));
+    for (const account of accountRows) {
+      accountMap.set(account.id, account);
+    }
+  }
+
+  const items: ZipPlanItem[] = [];
+  for (const entry of entries) {
+    const account = accountMap.get(entry.file.storageAccountId);
+    if (!account || account.status === 'disconnected') {
+      return {
+        error: {
+          status: 409,
+          code: 'PROVIDER_UNAVAILABLE',
+          message: `Storage account for "${entry.file.name}" is unavailable`,
+        },
+      };
+    }
+    items.push({ entryPath: entry.entryPath, file: entry.file, account });
+  }
+
+  return { items, totalBytes };
+}
+
+export async function collectFolderZipPlan(
+  rootFolder: Pick<typeof folders.$inferSelect, 'id' | 'userId'>,
+  db: Database = getDb(),
+): Promise<{ items: ZipPlanItem[]; totalBytes: number } | { error: ZipPlanError }> {
+  const ownerFolders = await db
+    .select({ id: folders.id, parentId: folders.parentId, name: folders.name })
+    .from(folders)
+    .where(and(eq(folders.userId, rootFolder.userId), isNull(folders.deletedAt)));
+
+  const childrenByParent = new Map<string, Array<{ id: string; name: string }>>();
+  for (const folder of ownerFolders) {
+    if (!folder.parentId) continue;
+    const list = childrenByParent.get(folder.parentId) ?? [];
+    list.push({ id: folder.id, name: folder.name });
+    childrenByParent.set(folder.parentId, list);
+  }
+
+  const pathByFolderId = new Map<string, string>();
+  pathByFolderId.set(rootFolder.id, '');
+  const queue: string[] = [rootFolder.id];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const currentPrefix = pathByFolderId.get(currentId) ?? '';
+    const children = childrenByParent.get(currentId) ?? [];
+    for (const child of children) {
+      if (pathByFolderId.has(child.id)) continue;
+      const safeName = sanitizeZipPathSegment(child.name, 'folder');
+      pathByFolderId.set(child.id, currentPrefix ? `${currentPrefix}/${safeName}` : safeName);
+      queue.push(child.id);
+    }
+  }
+
+  const folderIds = Array.from(pathByFolderId.keys());
+  const folderFiles: Array<typeof files.$inferSelect> = [];
+  for (const idBatch of chunkIds(folderIds)) {
+    const batchRows = await db
+      .select()
+      .from(files)
+      .where(and(inArray(files.folderId, idBatch), eq(files.status, 'active')));
+    folderFiles.push(...batchRows);
+    if (folderFiles.length > MAX_ZIP_FILES) {
+      break;
+    }
+  }
+
+  const entries = folderFiles.map((file) => {
+    const dir = file.folderId ? (pathByFolderId.get(file.folderId) ?? '') : '';
+    const safeFileName = sanitizeZipPathSegment(file.name, 'file');
+    return {
+      entryPath: dir ? `${dir}/${safeFileName}` : safeFileName,
+      file,
+    };
+  });
+
+  return validateAndHydrateZipItems(entries, db);
 }

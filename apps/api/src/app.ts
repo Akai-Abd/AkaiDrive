@@ -2,12 +2,16 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { getEnv } from './config/env.js';
 import { registerAdminAndKeyRoutes } from './routes/admin.js';
+import { registerApiV1Routes } from './routes/api-v1.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerDashboardRoutes } from './routes/dashboard.js';
 import { registerFileRoutes } from './routes/files.js';
+import { registerMigrationRoutes } from './routes/migrations.js';
+import { registerRoutingRulesRoutes } from './routes/routing-rules.js';
 import { registerSharesRoutes } from './routes/shares.js';
 import { registerStorageRoutes } from './routes/storage.js';
 import { registerUploadRoutes } from './routes/uploads.js';
+import { registerWebhookRoutes } from './routes/webhooks.js';
 import type { HonoAppEnv } from './types/hono.js';
 
 export function buildApp() {
@@ -32,7 +36,11 @@ export function buildApp() {
   registerAuthRoutes(app);
   registerStorageRoutes(app);
   registerUploadRoutes(app);
+  registerApiV1Routes(app);
   registerFileRoutes(app);
+  registerMigrationRoutes(app);
+  registerRoutingRulesRoutes(app);
+  registerWebhookRoutes(app);
   registerDashboardRoutes(app);
   registerSharesRoutes(app);
   registerAdminAndKeyRoutes(app);

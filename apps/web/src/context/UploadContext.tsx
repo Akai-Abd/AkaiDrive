@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
 import type { UploadStatus } from '@akaidrive/shared';
 import { apiRequest } from '../lib/api';
+import { uploadFileInChunks } from '../lib/chunk-uploader';
+import { useToast } from './ToastContext';
 
 export interface UploadTask {
   localId: string;
@@ -29,12 +31,12 @@ interface UploadContextValue {
 }
 
 const UploadContext = createContext<UploadContextValue | null>(null);
-// 16 MiB chunks keep every request safely under Cloudflare's 100 MB limit & 100s timeout, aligned to Drive's 256 KiB multiple
-const UPLOAD_CHUNK_SIZE = 16 * 1024 * 1024;
 
 export function UploadProvider({ children }: { children: React.ReactNode }) {
+  const { toast } = useToast();
   const [tasks, setTasks] = useState<UploadTask[]>([]);
-  const xhrMap = useRef(new Map<string, XMLHttpRequest>());
+  const abortMap = useRef(new Map<string, AbortController>());
+  const uploadIdMap = useRef(new Map<string, string>());
   const cancelledRef = useRef(new Set<string>());
   const doneCallbacks = useRef(new Map<string, () => void>());
   const activeCountRef = useRef(0);
@@ -61,119 +63,63 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   const runUpload = useCallback(
     async (task: UploadTask) => {
       cancelledRef.current.delete(task.localId);
+      const controller = new AbortController();
+      abortMap.current.set(task.localId, controller);
+      let lastDestinationName: string | undefined;
+
       updateTask(task.localId, { status: 'preparing', error: undefined, uploadedBytes: 0, speedBps: 0 });
       try {
-        const init = await apiRequest<{
-          uploadId: string;
-          storageAccountName: string;
-        }>('/api/uploads/init', {
-          method: 'POST',
-          body: JSON.stringify({
+        const result = await uploadFileInChunks({
+          file: task.file,
+          initUrl: '/api/uploads/init',
+          chunkUrl: (uploadId) => `/api/uploads/${uploadId}/chunk`,
+          cancelUrl: (uploadId) => `/api/uploads/${uploadId}/cancel`,
+          initBody: {
             fileName: task.file.name,
             mimeType: task.file.type || 'application/octet-stream',
             sizeBytes: task.file.size,
             folderId: task.folderId,
             storageAccountId: task.storageAccountId,
-            idempotencyKey: task.idempotencyKey,
-          }),
-        });
-
-        updateTask(task.localId, {
-          uploadId: init.uploadId,
-          destinationName: init.storageAccountName,
-          status: 'uploading',
-        });
-
-        const totalBytes = task.file.size;
-        const startedAt = Date.now();
-        let offset = 0;
-
-        do {
-          if (cancelledRef.current.has(task.localId)) {
-            throw new Error('ABORTED');
-          }
-
-          const end = Math.min(offset + UPLOAD_CHUNK_SIZE, totalBytes);
-          const isFinal = end >= totalBytes;
-          const slice = task.file.slice(offset, end);
-          const chunkStart = offset;
-
-          const sendChunkOnce = () =>
-            new Promise<void>((resolve, reject) => {
-              const xhr = new XMLHttpRequest();
-              xhrMap.current.set(task.localId, xhr);
-
-              xhr.open('PUT', `/api/uploads/${init.uploadId}/chunk`, true);
-              xhr.withCredentials = true;
-              xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-              xhr.setRequestHeader('x-chunk-start', String(chunkStart));
-              xhr.setRequestHeader('x-chunk-final', isFinal ? '1' : '0');
-
-              xhr.upload.onprogress = (evt) => {
-                if (!evt.lengthComputable) return;
-                const uploadedBytes = Math.min(totalBytes, chunkStart + evt.loaded);
-                const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
-                const speedBps = uploadedBytes / elapsedSec;
-                const remaining = Math.max(0, totalBytes - uploadedBytes);
-                const etaSeconds = speedBps > 0 ? Math.round(remaining / speedBps) : null;
-                updateTask(task.localId, {
-                  uploadedBytes,
-                  speedBps,
-                  etaSeconds,
-                  status: uploadedBytes >= totalBytes ? 'processing' : 'uploading',
-                });
-              };
-
-              xhr.onload = () => {
-                xhrMap.current.delete(task.localId);
-                if (xhr.status >= 200 && xhr.status < 300) {
-                  resolve();
-                } else {
-                  let msg = `Upload failed (${xhr.status})`;
-                  try {
-                    const parsed = JSON.parse(xhr.responseText);
-                    if (parsed?.error?.message) msg = parsed.error.message;
-                  } catch {
-                    // Use default message
-                  }
-                  const err = new Error(msg) as Error & { retryable?: boolean };
-                  err.retryable = xhr.status === 429 || xhr.status === 502 || xhr.status === 503 || xhr.status === 504;
-                  reject(err);
-                }
-              };
-
-              xhr.onerror = () => {
-                xhrMap.current.delete(task.localId);
-                const err = new Error('Network error during upload') as Error & { retryable?: boolean };
-                err.retryable = true;
-                reject(err);
-              };
-
-              xhr.onabort = () => {
-                xhrMap.current.delete(task.localId);
-                reject(new Error('ABORTED'));
-              };
-
-              xhr.send(slice);
-            });
-
-          for (let attempt = 0; ; attempt++) {
-            try {
-              await sendChunkOnce();
-              break;
-            } catch (err) {
-              const retryable = Boolean((err as { retryable?: boolean }).retryable);
-              if (!retryable || attempt >= 2 || cancelledRef.current.has(task.localId)) {
-                throw err;
-              }
-              await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+          },
+          idempotencyKey: task.idempotencyKey,
+          allowFailover: task.storageAccountId === null,
+          maxFailovers: 2,
+          signal: controller.signal,
+          onStatusChange: (status) => {
+            updateTask(task.localId, { status });
+          },
+          onFailover: ({ nextDestinationName }) => {
+            const prevName = lastDestinationName || 'Storage account';
+            const nextName = nextDestinationName || 'another destination';
+            toast.info(`${prevName} unavailable — rerouted to ${nextName}`);
+          },
+          onProgress: (progress) => {
+            if (progress.destinationName) {
+              lastDestinationName = progress.destinationName;
             }
-          }
+            if (progress.uploadId) {
+              uploadIdMap.current.set(task.localId, progress.uploadId);
+            } else {
+              uploadIdMap.current.delete(task.localId);
+            }
+            const patch: Partial<UploadTask> = {
+              uploadedBytes: progress.uploadedBytes,
+              speedBps: progress.speedBps,
+              etaSeconds: progress.etaSeconds,
+            };
+            if (progress.destinationName !== undefined) {
+              patch.destinationName = progress.destinationName;
+            }
+            if (progress.uploadId !== undefined) {
+              patch.uploadId = progress.uploadId;
+            }
+            updateTask(task.localId, patch);
+          },
+        });
 
-          offset = end;
-        } while (offset < totalBytes);
-
+        uploadIdMap.current.delete(task.localId);
         updateTask(task.localId, {
+          uploadId: result.uploadId,
           status: 'completed',
           uploadedBytes: task.file.size,
           etaSeconds: 0,
@@ -183,14 +129,16 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       } catch (err) {
         doneCallbacks.current.delete(task.localId);
         const msg = err instanceof Error ? err.message : 'Upload failed';
-        if (msg === 'ABORTED') {
+        if (msg === 'ABORTED' || cancelledRef.current.has(task.localId)) {
           updateTask(task.localId, { status: 'cancelled', etaSeconds: null });
         } else {
           updateTask(task.localId, { status: 'failed', error: msg, etaSeconds: null });
         }
+      } finally {
+        abortMap.current.delete(task.localId);
       }
     },
-    [updateTask],
+    [toast, updateTask],
   );
 
   runUploadRef.current = runUpload;
@@ -231,11 +179,13 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       cancelledRef.current.add(localId);
       doneCallbacks.current.delete(localId);
       pendingQueueRef.current = pendingQueueRef.current.filter((t) => t.localId !== localId);
-      const xhr = xhrMap.current.get(localId);
-      if (xhr) xhr.abort();
+      const controller = abortMap.current.get(localId);
+      if (controller) controller.abort();
       const target = tasks.find((t) => t.localId === localId);
-      if (target?.uploadId) {
-        await apiRequest(`/api/uploads/${target.uploadId}/cancel`, { method: 'POST' }).catch(
+      const uploadId = uploadIdMap.current.get(localId) ?? target?.uploadId;
+      uploadIdMap.current.delete(localId);
+      if (uploadId) {
+        await apiRequest(`/api/uploads/${uploadId}/cancel`, { method: 'POST' }).catch(
           () => undefined,
         );
       }
@@ -249,17 +199,20 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       const target = tasks.find((t) => t.localId === localId);
       if (!target) return;
       cancelledRef.current.delete(localId);
-      const previousUploadId = target.uploadId;
+      const previousUploadId = uploadIdMap.current.get(localId) ?? target.uploadId;
+      uploadIdMap.current.delete(localId);
       const nextKey = previousUploadId ? crypto.randomUUID() : target.idempotencyKey;
       const nextTask = {
         ...target,
         uploadId: undefined,
+        destinationName: undefined,
         idempotencyKey: nextKey,
         status: 'queued' as const,
         error: undefined,
       };
       updateTask(localId, {
         uploadId: undefined,
+        destinationName: undefined,
         idempotencyKey: nextKey,
         status: 'queued',
         error: undefined,

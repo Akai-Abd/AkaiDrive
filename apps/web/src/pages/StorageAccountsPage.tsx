@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   CheckCircle2,
   Clock,
   HardDrive,
@@ -14,7 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ConfirmModal } from '../components/Modal';
+import { ConfirmModal, Modal } from '../components/Modal';
 import {
   Alert,
   Badge,
@@ -65,6 +66,17 @@ interface SyncJobRow {
   finishedAt: string | null;
 }
 
+interface MigrationJobProgress {
+  id: string;
+  fileId: string;
+  sourceAccountId: string;
+  destinationAccountId: string;
+  status: 'queued' | 'copying' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+  bytesCopied: number;
+  totalBytes: number;
+  errorMessage?: string | null;
+}
+
 function getAccountStatusTone(status: string): BadgeTone {
   if (status === 'connected') return 'success';
   if (status === 'disabled') return 'neutral';
@@ -81,6 +93,14 @@ export function StorageAccountsPage() {
   const [expandedJobsId, setExpandedJobsId] = useState<string | null>(null);
   const [historyLoadingId, setHistoryLoadingId] = useState<string | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<Account | null>(null);
+  const [evacuateTarget, setEvacuateTarget] = useState<Account | null>(null);
+  const [evacuateDestAccountId, setEvacuateDestAccountId] = useState('');
+  const [evacuatePhase, setEvacuatePhase] = useState<'confirm' | 'running' | 'ready' | 'error'>('confirm');
+  const [evacuateJobs, setEvacuateJobs] = useState<MigrationJobProgress[]>([]);
+  const [evacuateError, setEvacuateError] = useState('');
+  const [disconnectingAfterEvac, setDisconnectingAfterEvac] = useState(false);
+  const evacuateAbortRef = useRef(false);
+  const evacuateDestSelectId = useId();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -89,6 +109,10 @@ export function StorageAccountsPage() {
   const [error, setError] = useState(searchParams.get('error') || '');
 
   const canConnectDrive = user?.role === 'admin' || user?.driveAccessStatus === 'approved';
+  const connectedAccounts = useMemo(
+    () => accounts.filter((a) => a.isEnabled && a.status === 'connected'),
+    [accounts],
+  );
 
   useEffect(() => {
     if (user && !requestEmail) {
@@ -205,6 +229,167 @@ export function StorageAccountsPage() {
       toast.error(msg);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const openEvacuateModal = (acc: Account) => {
+    evacuateAbortRef.current = false;
+    setEvacuateTarget(acc);
+    setEvacuateDestAccountId('');
+    setEvacuatePhase('confirm');
+    setEvacuateJobs([]);
+    setEvacuateError('');
+  };
+
+  const closeEvacuateModal = () => {
+    if (evacuatePhase === 'running' || disconnectingAfterEvac) return;
+    setEvacuateTarget(null);
+    setEvacuateJobs([]);
+    setEvacuateError('');
+    setEvacuatePhase('confirm');
+  };
+
+  const handleCancelEvacuation = async () => {
+    evacuateAbortRef.current = true;
+    const pending = evacuateJobs.filter((j) => j.status === 'queued' || j.status === 'copying');
+    for (const job of pending) {
+      try {
+        await apiRequest(`/api/migrations/${job.id}/cancel`, { method: 'POST' });
+      } catch {
+        // Best-effort cancellation
+      }
+    }
+  };
+
+  const startEvacuation = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!evacuateTarget || evacuatePhase === 'running') return;
+    evacuateAbortRef.current = false;
+    setEvacuateError('');
+    setEvacuatePhase('running');
+
+    try {
+      const jobs = await apiRequest<MigrationJobProgress[]>(
+        `/api/storage-accounts/${evacuateTarget.id}/evacuate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ destinationAccountId: evacuateDestAccountId || null }),
+        },
+      );
+
+      let jobsToRun = jobs;
+      if (jobsToRun.length === 0) {
+        jobsToRun = await apiRequest<MigrationJobProgress[]>(
+          `/api/migrations?sourceAccountId=${encodeURIComponent(evacuateTarget.id)}&activeOnly=1`,
+        );
+        if (jobsToRun.length === 0) {
+          setEvacuateJobs([]);
+          setEvacuatePhase('ready');
+          return;
+        }
+      }
+
+      if (jobsToRun.some((j) => j.status === 'verifying')) {
+        setEvacuateJobs(jobsToRun);
+        setEvacuatePhase('error');
+        setEvacuateError(
+          'Another migration step is currently running for this Drive. Wait for it to finish and retry.',
+        );
+        return;
+      }
+
+      const working = [...jobsToRun];
+      setEvacuateJobs(working);
+
+      let failedCount = 0;
+      let cancelledCount = 0;
+
+      for (let i = 0; i < working.length; i++) {
+        if (evacuateAbortRef.current) break;
+        let current = working[i];
+        while (current.status === 'queued' || current.status === 'copying') {
+          if (evacuateAbortRef.current) break;
+          const updated = await apiRequest<MigrationJobProgress>(
+            `/api/migrations/${current.id}/step`,
+            { method: 'POST' },
+          );
+          current = updated;
+          working[i] = updated;
+          setEvacuateJobs([...working]);
+          if (evacuateAbortRef.current && (current.status === 'queued' || current.status === 'copying')) {
+            try {
+              await apiRequest(`/api/migrations/${current.id}/cancel`, { method: 'POST' });
+              current = { ...current, status: 'cancelled' };
+              working[i] = current;
+              setEvacuateJobs([...working]);
+            } catch {
+              // Best-effort cancellation after active step settled
+            }
+            break;
+          }
+        }
+        if (current.status === 'failed') failedCount += 1;
+        if (current.status === 'cancelled') cancelledCount += 1;
+      }
+
+      if (evacuateAbortRef.current) {
+        for (let i = 0; i < working.length; i++) {
+          if (working[i].status === 'queued' || working[i].status === 'copying') {
+            try {
+              await apiRequest(`/api/migrations/${working[i].id}/cancel`, { method: 'POST' });
+              working[i] = { ...working[i], status: 'cancelled' };
+              cancelledCount += 1;
+            } catch {
+              // Best-effort cancellation
+            }
+          }
+        }
+        setEvacuateJobs([...working]);
+      }
+
+      const stillActiveCount = working.filter(
+        (j) => j.status === 'queued' || j.status === 'copying' || j.status === 'verifying',
+      ).length;
+
+      await load();
+
+      if (failedCount > 0 || cancelledCount > 0 || stillActiveCount > 0 || evacuateAbortRef.current) {
+        setEvacuatePhase('error');
+        setEvacuateError(
+          failedCount > 0
+            ? `${failedCount} file(s) failed to migrate. Remaining files were left untouched on "${evacuateTarget.displayName}".`
+            : stillActiveCount > 0
+              ? `${stillActiveCount} file(s) are still migrating or waiting. Wait for them to finish and retry.`
+              : 'Evacuation stopped before all files finished migrating.',
+        );
+      } else {
+        setEvacuatePhase('ready');
+        toast.success(`Evacuated ${working.length} file(s) from "${evacuateTarget.displayName}".`);
+      }
+    } catch (err) {
+      setEvacuatePhase('error');
+      setEvacuateError(err instanceof Error ? err.message : 'Failed to start account evacuation');
+    }
+  };
+
+  const finishEvacuateDisconnect = async () => {
+    if (!evacuateTarget) return;
+    setDisconnectingAfterEvac(true);
+    setEvacuateError('');
+    try {
+      await apiRequest(`/api/storage-accounts/${evacuateTarget.id}`, { method: 'DELETE' });
+      const name = evacuateTarget.displayName;
+      setEvacuateTarget(null);
+      setEvacuateJobs([]);
+      setEvacuatePhase('confirm');
+      await load();
+      toast.success(`Disconnected "${name}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to disconnect account';
+      setEvacuateError(msg);
+      toast.error(msg);
+    } finally {
+      setDisconnectingAfterEvac(false);
     }
   };
 
@@ -512,10 +697,16 @@ export function StorageAccountsPage() {
                 onSelect: () => void toggleEnabled(acc),
               },
               {
+                label: 'Evacuate & Disconnect',
+                icon: ArrowLeftRight,
+                disabled: isBusy || acc.status === 'disconnected',
+                separator: true,
+                onSelect: () => openEvacuateModal(acc),
+              },
+              {
                 label: 'Disconnect',
                 icon: Unlink,
                 danger: true,
-                separator: true,
                 onSelect: () => setDisconnectTarget(acc),
               },
             ];
@@ -697,6 +888,192 @@ export function StorageAccountsPage() {
           }
         }}
       />
+
+      <Modal
+        open={Boolean(evacuateTarget)}
+        onClose={closeEvacuateModal}
+        title={`Evacuate & Disconnect${evacuateTarget ? ` "${evacuateTarget.displayName}"` : ''}`}
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          {evacuateError && <Alert tone="error">{evacuateError}</Alert>}
+
+          {evacuatePhase === 'confirm' && evacuateTarget && (
+            <form onSubmit={(e) => void startEvacuation(e)} className="space-y-4">
+              <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+                All active, trashed, and conflict files on <strong>{evacuateTarget.displayName}</strong>{' '}
+                will be streamed in 16 MiB chunks, verified by size and checksum, and swapped in D1
+                before deleting each source copy. You can disconnect once 0 files remain.
+              </p>
+
+              <div>
+                <label
+                  htmlFor={evacuateDestSelectId}
+                  className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1.5"
+                >
+                  Target Google Drive
+                </label>
+                <select
+                  id={evacuateDestSelectId}
+                  value={evacuateDestAccountId}
+                  onChange={(e) => setEvacuateDestAccountId(e.target.value)}
+                  className="input-field py-2.5 min-h-[40px]"
+                >
+                  <option value="">Auto-route (best available)</option>
+                  {connectedAccounts
+                    .filter((acc) => acc.id !== evacuateTarget.id)
+                    .map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.displayName} ({formatBytes(acc.quotaAvailableBytes)} free)
+                      </option>
+                    ))}
+                </select>
+                {connectedAccounts.filter((acc) => acc.id !== evacuateTarget.id).length === 0 && (
+                  <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">
+                    No other connected Drive accounts available. Connect another Drive first, or
+                    use Disconnect to keep files on Google Drive untouched.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={closeEvacuateModal}>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  disabled={
+                    connectedAccounts.filter((acc) => acc.id !== evacuateTarget.id).length === 0
+                  }
+                >
+                  Start Evacuation
+                </Button>
+              </div>
+            </form>
+          )}
+
+          {(evacuatePhase === 'running' || evacuatePhase === 'error') && (
+            <div className="space-y-3" aria-live="polite">
+              {evacuateJobs.length > 0 &&
+                (() => {
+                  const totalBytes = evacuateJobs.reduce((sum, j) => sum + j.totalBytes, 0);
+                  const copiedBytes = evacuateJobs.reduce(
+                    (sum, j) => sum + (j.status === 'completed' ? j.totalBytes : j.bytesCopied),
+                    0,
+                  );
+                  const doneCount = evacuateJobs.filter((j) =>
+                    ['completed', 'failed', 'cancelled'].includes(j.status),
+                  ).length;
+                  const pct =
+                    totalBytes > 0
+                      ? Math.min(100, Math.round((copiedBytes / totalBytes) * 100))
+                      : Math.round((doneCount / evacuateJobs.length) * 100);
+                  return (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs text-zinc-600 dark:text-zinc-400 tabular-nums">
+                        <span>
+                          {doneCount} / {evacuateJobs.length} files
+                        </span>
+                        <span>
+                          {formatBytes(copiedBytes)} / {formatBytes(totalBytes)} ({pct}%)
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-valuenow={pct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label="Account evacuation progress"
+                        className="h-2 rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden"
+                      >
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
+
+              {evacuateJobs.length > 0 && (
+                <div className="max-h-40 overflow-y-auto divide-y divide-zinc-200/70 dark:divide-white/[0.06] text-xs">
+                  {evacuateJobs.map((job) => (
+                    <div key={job.id} className="py-1.5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
+                          {job.fileId.slice(0, 8)}… · {formatBytes(job.totalBytes)}
+                        </span>
+                        <Badge
+                          tone={
+                            job.status === 'completed'
+                              ? 'success'
+                              : job.status === 'failed'
+                                ? 'danger'
+                                : job.status === 'cancelled'
+                                  ? 'neutral'
+                                  : 'indigo'
+                          }
+                          className="capitalize shrink-0"
+                        >
+                          {job.status}
+                        </Badge>
+                      </div>
+                      {job.errorMessage && (
+                        <div className="text-[11px] text-rose-600 dark:text-rose-400 break-words">
+                          {job.errorMessage}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                {evacuatePhase === 'running' ? (
+                  <Button variant="outline-danger" onClick={() => void handleCancelEvacuation()}>
+                    Cancel
+                  </Button>
+                ) : (
+                  <>
+                    <Button variant="secondary" onClick={closeEvacuateModal}>
+                      Close
+                    </Button>
+                    <Button variant="primary" onClick={() => setEvacuatePhase('confirm')}>
+                      Retry
+                    </Button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {evacuatePhase === 'ready' && evacuateTarget && (
+            <div className="space-y-4" aria-live="polite">
+              <Alert tone="success">
+                0 files remain on <strong>{evacuateTarget.displayName}</strong>. It is safe to
+                disconnect this Google Drive account.
+              </Alert>
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="secondary"
+                  onClick={closeEvacuateModal}
+                  disabled={disconnectingAfterEvac}
+                >
+                  Keep Connected
+                </Button>
+                <Button
+                  variant="danger"
+                  loading={disconnectingAfterEvac}
+                  onClick={() => void finishEvacuateDisconnect()}
+                >
+                  Disconnect Now
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

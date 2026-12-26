@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { getDb } from '../db/index.js';
 import { uploads } from '../db/schema.js';
 import { isValidUuid } from '../lib/validation.js';
-import { requireApiKey, requireSession } from '../middleware/auth.js';
+import { isTargetWithinApiKeyScope, requireApiKey, requireSession } from '../middleware/auth.js';
 import { RoutingError } from '../services/routing.js';
 import {
   cancelUpload,
@@ -12,18 +12,171 @@ import {
   processUploadStream,
   UploadChunkError,
 } from '../services/uploads.js';
-import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
+import { getClientIp, parseJsonBody, type AppContext, type AppHono } from '../types/hono.js';
 
 const MAX_CHUNK_REQUEST_BYTES = 64 * 1024 * 1024; // Must stay below Cloudflare's 100 MB request cap
 
-const initUploadSchema = z.object({
+export const initUploadSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
   mimeType: z.string().trim().max(255).default('application/octet-stream'),
   sizeBytes: z.number().int().min(0),
   folderId: z.string().uuid().nullable().optional(),
   storageAccountId: z.string().uuid().nullable().optional(),
+  excludeAccountIds: z.array(z.string().uuid()).max(20).optional(),
   idempotencyKey: z.string().trim().min(1).max(128).optional(),
 });
+
+export async function executeInitUpload(
+  c: AppContext,
+  data: z.infer<typeof initUploadSchema>,
+  folderId: string | null,
+): Promise<Response> {
+  const user = c.get('authUser')!;
+  try {
+    const { upload, account } = await initiateUpload({
+      userId: user.id,
+      folderId,
+      fileName: data.fileName,
+      mimeType: data.mimeType,
+      expectedSizeBytes: data.sizeBytes,
+      routingPolicy: user.routingPolicy,
+      minFreeReserveBytes: user.minFreeReserveBytes,
+      manualAccountId: data.storageAccountId ?? null,
+      excludeAccountIds: data.excludeAccountIds,
+      idempotencyKey: data.idempotencyKey ?? null,
+    });
+
+    return c.json(
+      {
+        success: true,
+        data: {
+          uploadId: upload.id,
+          storageAccountId: account.id,
+          storageAccountName: account.displayName,
+          provider: account.provider,
+          status: upload.status,
+        },
+      },
+      201,
+    );
+  } catch (err) {
+    if (err instanceof RoutingError) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        },
+        err.code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
+      );
+    }
+    const code = (err as Error & { code?: string }).code || 'INVALID_FILE';
+    return c.json(
+      {
+        success: false,
+        error: { code, message: err instanceof Error ? err.message : 'Upload init failed' },
+      },
+      code === 'FILE_TOO_LARGE' ? 413 : 400,
+    );
+  }
+}
+
+export async function executeChunkUpload(
+  c: AppContext,
+  uploadId: string,
+  userId: string,
+): Promise<Response> {
+  const startRaw = c.req.header('x-chunk-start');
+  const startByte = Number(startRaw);
+  if (startRaw === undefined || !Number.isInteger(startByte) || startByte < 0) {
+    return c.json(
+      {
+        success: false,
+        error: { code: 'VALIDATION_ERROR', message: 'x-chunk-start header must be a non-negative integer' },
+      },
+      400,
+    );
+  }
+
+  const finalHeader = String(c.req.header('x-chunk-final') ?? '').toLowerCase();
+  const isFinal = finalHeader === '1' || finalHeader === 'true';
+  const allowFailover = c.req.header('x-allow-failover') === '1';
+
+  try {
+    const contentLengthHeader = c.req.header('content-length');
+    const declaredLen = contentLengthHeader !== undefined ? Number(contentLengthHeader) : Number.NaN;
+
+    let chunk: Uint8Array | ReadableStream<Uint8Array>;
+    let chunkLength: number;
+
+    // Stream zero-buffer directly to Google Drive when Content-Length > 0, staying well under Workers' 128 MB RAM cap.
+    if (c.req.raw.body && Number.isInteger(declaredLen) && declaredLen > 0) {
+      if (declaredLen > MAX_CHUNK_REQUEST_BYTES) {
+        throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
+      }
+      chunk = c.req.raw.body;
+      chunkLength = declaredLen;
+    } else if (declaredLen === 0) {
+      chunk = new Uint8Array(0);
+      chunkLength = 0;
+    } else {
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      if (buf.byteLength > MAX_CHUNK_REQUEST_BYTES) {
+        throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
+      }
+      chunk = buf;
+      chunkLength = buf.byteLength;
+    }
+
+    const result = await processUploadChunk({
+      uploadId,
+      userId,
+      startByte,
+      chunk,
+      chunkLength,
+      isFinal,
+      ip: getClientIp(c),
+      allowFailover,
+    });
+
+    return c.json({
+      success: true,
+      data: {
+        uploadId: result.upload.id,
+        uploadedBytes: result.completed ? result.file.sizeBytes : result.upload.uploadedBytes,
+        completed: result.completed,
+        file: result.completed ? result.file : undefined,
+      },
+    });
+  } catch (err) {
+    if (err instanceof UploadChunkError) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details ? { details: err.details } : {}),
+          },
+        },
+        err.statusCode as 400 | 404 | 409 | 413 | 503,
+      );
+    }
+    return c.json(
+      {
+        success: false,
+        error: {
+          code: 'UPLOAD_FAILED',
+          message: err instanceof Error ? err.message : 'Chunk upload failed',
+        },
+      },
+      500,
+    );
+  }
+}
 
 export function registerUploadRoutes(app: AppHono): void {
   app.get('/api/uploads', requireSession, async (c) => {
@@ -49,49 +202,7 @@ export function registerUploadRoutes(app: AppHono): void {
       );
     }
 
-    const user = c.get('authUser')!;
-    try {
-      const { upload, account } = await initiateUpload({
-        userId: user.id,
-        folderId: parsed.data.folderId ?? null,
-        fileName: parsed.data.fileName,
-        mimeType: parsed.data.mimeType,
-        expectedSizeBytes: parsed.data.sizeBytes,
-        routingPolicy: user.routingPolicy,
-        minFreeReserveBytes: user.minFreeReserveBytes,
-        manualAccountId: parsed.data.storageAccountId ?? null,
-        idempotencyKey: parsed.data.idempotencyKey ?? null,
-      });
-
-      return c.json(
-        {
-          success: true,
-          data: {
-            uploadId: upload.id,
-            storageAccountId: account.id,
-            storageAccountName: account.displayName,
-            provider: account.provider,
-            status: upload.status,
-          },
-        },
-        201,
-      );
-    } catch (err) {
-      if (err instanceof RoutingError) {
-        return c.json(
-          { success: false, error: { code: err.code, message: err.message } },
-          err.code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
-        );
-      }
-      const code = (err as Error & { code?: string }).code || 'INVALID_FILE';
-      return c.json(
-        {
-          success: false,
-          error: { code, message: err instanceof Error ? err.message : 'Upload init failed' },
-        },
-        code === 'FILE_TOO_LARGE' ? 413 : 400,
-      );
-    }
+    return executeInitUpload(c, parsed.data, parsed.data.folderId ?? null);
   });
 
   app.put('/api/uploads/:id/chunk', requireSession, async (c) => {
@@ -103,84 +214,7 @@ export function registerUploadRoutes(app: AppHono): void {
       );
     }
 
-    const startRaw = c.req.header('x-chunk-start');
-    const startByte = Number(startRaw);
-    if (startRaw === undefined || !Number.isInteger(startByte) || startByte < 0) {
-      return c.json(
-        {
-          success: false,
-          error: { code: 'VALIDATION_ERROR', message: 'x-chunk-start header must be a non-negative integer' },
-        },
-        400,
-      );
-    }
-
-    const finalHeader = String(c.req.header('x-chunk-final') ?? '').toLowerCase();
-    const isFinal = finalHeader === '1' || finalHeader === 'true';
-
-    try {
-      const contentLengthHeader = c.req.header('content-length');
-      const declaredLen = contentLengthHeader !== undefined ? Number(contentLengthHeader) : Number.NaN;
-
-      let chunk: Uint8Array | ReadableStream<Uint8Array>;
-      let chunkLength: number;
-
-      // Stream zero-buffer directly to Google Drive when Content-Length > 0, staying well under Workers' 128 MB RAM cap.
-      if (c.req.raw.body && Number.isInteger(declaredLen) && declaredLen > 0) {
-        if (declaredLen > MAX_CHUNK_REQUEST_BYTES) {
-          throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
-        }
-        chunk = c.req.raw.body;
-        chunkLength = declaredLen;
-      } else if (declaredLen === 0) {
-        chunk = new Uint8Array(0);
-        chunkLength = 0;
-      } else {
-        const buf = new Uint8Array(await c.req.arrayBuffer());
-        if (buf.byteLength > MAX_CHUNK_REQUEST_BYTES) {
-          throw new UploadChunkError(413, 'CHUNK_TOO_LARGE', `Chunk exceeds ${MAX_CHUNK_REQUEST_BYTES} bytes`);
-        }
-        chunk = buf;
-        chunkLength = buf.byteLength;
-      }
-
-      const result = await processUploadChunk({
-        uploadId: id,
-        userId: c.get('authUser')!.id,
-        startByte,
-        chunk,
-        chunkLength,
-        isFinal,
-        ip: getClientIp(c),
-      });
-
-      return c.json({
-        success: true,
-        data: {
-          uploadId: result.upload.id,
-          uploadedBytes: result.completed ? result.file.sizeBytes : result.upload.uploadedBytes,
-          completed: result.completed,
-          file: result.completed ? result.file : undefined,
-        },
-      });
-    } catch (err) {
-      if (err instanceof UploadChunkError) {
-        return c.json(
-          { success: false, error: { code: err.code, message: err.message } },
-          err.statusCode as 400 | 404 | 409 | 413,
-        );
-      }
-      return c.json(
-        {
-          success: false,
-          error: {
-            code: 'UPLOAD_FAILED',
-            message: err instanceof Error ? err.message : 'Chunk upload failed',
-          },
-        },
-        500,
-      );
-    }
+    return executeChunkUpload(c, id, c.get('authUser')!.id);
   });
 
   app.post('/api/uploads/:id/cancel', requireSession, async (c) => {
@@ -244,10 +278,25 @@ export function registerUploadRoutes(app: AppHono): void {
       );
     }
 
+    const apiKeyFolderId = c.get('apiKeyFolderId') ?? null;
+    const resolvedFolderId = folderId ?? apiKeyFolderId;
+    if (apiKeyFolderId) {
+      const allowed = await isTargetWithinApiKeyScope(user.id, resolvedFolderId, apiKeyFolderId);
+      if (!allowed) {
+        return c.json(
+          {
+            success: false,
+            error: { code: 'FORBIDDEN', message: 'API key is restricted to its scoped folder' },
+          },
+          403,
+        );
+      }
+    }
+
     try {
       const { upload, account } = await initiateUpload({
         userId: user.id,
-        folderId,
+        folderId: resolvedFolderId,
         fileName: fileField.name || 'upload.bin',
         mimeType: fileField.type || 'application/octet-stream',
         expectedSizeBytes: fileField.size,
@@ -277,9 +326,11 @@ export function registerUploadRoutes(app: AppHono): void {
       );
     } catch (err) {
       if (err instanceof RoutingError) {
+        const code =
+          err.code === 'PROVIDER_FAILOVER_ELIGIBLE' ? 'PROVIDER_UNAVAILABLE' : err.code;
         return c.json(
-          { success: false, error: { code: err.code, message: err.message } },
-          err.code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
+          { success: false, error: { code, message: err.message } },
+          code === 'INSUFFICIENT_STORAGE' ? 507 : 503,
         );
       }
       const code = (err as Error & { code?: string }).code || 'INTERNAL_ERROR';
