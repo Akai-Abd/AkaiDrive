@@ -675,7 +675,11 @@ export function StorageAccountsPage() {
       <ConfirmModal
         open={Boolean(disconnectTarget)}
         title="Disconnect Google Drive"
-        message={`Disconnect "${disconnectTarget?.displayName}"? Underlying Google Drive files will NOT be deleted.`}
+        message={
+          disconnectTarget
+            ? `Disconnect "${disconnectTarget.displayName}"? Underlying Google Drive files will NOT be deleted.`
+            : 'Disconnect this Google Drive account? Underlying Google Drive files will NOT be deleted.'
+        }
         confirmLabel="Disconnect"
         danger
         onClose={() => setDisconnectTarget(null)}

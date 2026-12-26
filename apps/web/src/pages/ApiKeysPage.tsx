@@ -283,7 +283,11 @@ const data = await res.json();`}</pre>
       <ConfirmModal
         open={Boolean(revokeTarget)}
         title="Revoke API Key"
-        message={`Revoke "${revokeTarget?.name}"? Any scripts or services using this key will immediately lose access.`}
+        message={
+          revokeTarget
+            ? `Revoke "${revokeTarget.name}"? Any scripts or services using this key will immediately lose access.`
+            : 'Revoke this API key? Any scripts or services using this key will immediately lose access.'
+        }
         confirmLabel="Revoke Key"
         danger
         onClose={() => setRevokeTarget(null)}

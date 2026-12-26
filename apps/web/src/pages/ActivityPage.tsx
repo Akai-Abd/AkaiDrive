@@ -149,7 +149,7 @@ export function ActivityPage() {
                         <button
                           type="button"
                           aria-expanded={isExpanded}
-                          aria-controls={detailsId}
+                          aria-controls={isExpanded ? detailsId : undefined}
                           onClick={(e) => {
                             e.stopPropagation();
                             toggleExpand(row.id);
@@ -195,7 +195,7 @@ export function ActivityPage() {
                     </tr>
                     {isExpanded && (
                       <tr id={detailsId} className="bg-zinc-50/80 dark:bg-zinc-900/50">
-                        <td colSpan={4} className="p-3.5 sm:px-5 sm:py-4 space-y-2.5">
+                        <td colSpan={4} className="max-w-0 p-3.5 sm:px-5 sm:py-4 space-y-2.5">
                           <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400">
                             <span>
                               <span className="font-semibold text-zinc-700 dark:text-zinc-300">
@@ -224,7 +224,7 @@ export function ActivityPage() {
                               </span>
                             )}
                           </div>
-                          <pre className="overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-200">
+                          <pre className="w-0 min-w-full overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-200">
                             {JSON.stringify(row.metadata ?? {}, null, 2)}
                           </pre>
                         </td>
