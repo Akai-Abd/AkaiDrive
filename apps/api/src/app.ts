@@ -6,6 +6,7 @@ import { registerApiV1Routes } from './routes/api-v1.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerDashboardRoutes } from './routes/dashboard.js';
 import { registerFileRoutes } from './routes/files.js';
+import { registerMigrationRoutes } from './routes/migrations.js';
 import { registerSharesRoutes } from './routes/shares.js';
 import { registerStorageRoutes } from './routes/storage.js';
 import { registerUploadRoutes } from './routes/uploads.js';
@@ -35,6 +36,7 @@ export function buildApp() {
   registerUploadRoutes(app);
   registerApiV1Routes(app);
   registerFileRoutes(app);
+  registerMigrationRoutes(app);
   registerDashboardRoutes(app);
   registerSharesRoutes(app);
   registerAdminAndKeyRoutes(app);

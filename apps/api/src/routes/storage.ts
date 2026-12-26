@@ -1,4 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import { getEnv } from '../config/env.js';
 import { getDb } from '../db/index.js';
@@ -10,6 +11,7 @@ import { isValidUuid } from '../lib/validation.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import { isAuthExpiredError } from '../services/google-oauth.js';
+import { enqueueAccountEvacuation, MigrationError } from '../services/migrations.js';
 import { syncStorageAccount } from '../services/sync.js';
 import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
 
@@ -320,6 +322,49 @@ export function registerStorageRoutes(app: AppHono): void {
       .orderBy(desc(syncJobs.startedAt))
       .limit(20);
     return c.json({ success: true, data: jobs });
+  });
+
+  app.post('/api/storage-accounts/:id/evacuate', async (c) => {
+    const id = c.req.param('id');
+    if (!isValidUuid(id)) {
+      return c.json(
+        { success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid storage account ID' } },
+        400,
+      );
+    }
+    const schema = z.object({
+      destinationAccountId: z.string().uuid().nullable().optional(),
+    });
+    const parsed = schema.safeParse((await parseJsonBody(c)) ?? {});
+    if (!parsed.success) {
+      return c.json(
+        {
+          success: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message || 'Invalid evacuation request',
+          },
+        },
+        400,
+      );
+    }
+
+    try {
+      const jobs = await enqueueAccountEvacuation(
+        c.get('authUser')!.id,
+        id,
+        parsed.data.destinationAccountId ?? null,
+      );
+      return c.json({ success: true, data: jobs }, 201);
+    } catch (err) {
+      if (err instanceof MigrationError) {
+        return c.json(
+          { success: false, error: { code: err.code, message: err.message } },
+          err.statusCode as ContentfulStatusCode,
+        );
+      }
+      throw err;
+    }
   });
 
   // Disconnect without deleting underlying Google Drive files (BR-009 / FR-STORAGE-004)

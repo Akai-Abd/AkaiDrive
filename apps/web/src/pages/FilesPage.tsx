@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -75,6 +76,18 @@ interface StorageOption {
   displayName: string;
   status: string;
   isEnabled: boolean;
+}
+
+interface MigrationJobProgress {
+  id: string;
+  fileId: string;
+  fileName?: string;
+  sourceAccountId: string;
+  destinationAccountId: string;
+  status: 'queued' | 'copying' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+  bytesCopied: number;
+  totalBytes: number;
+  errorMessage?: string | null;
 }
 
 interface DuplicateFileEntry {
@@ -179,11 +192,22 @@ export function FilesPage() {
   const [moveDestFolderId, setMoveDestFolderId] = useState<string>('');
   const [moveBusy, setMoveBusy] = useState(false);
   const [moveError, setMoveError] = useState('');
+  const [migrateTargets, setMigrateTargets] = useState<Array<{
+    id: string;
+    name: string;
+    storageAccountId: string;
+  }> | null>(null);
+  const [migrateDestAccountId, setMigrateDestAccountId] = useState('');
+  const [migrateDeleteSource, setMigrateDeleteSource] = useState(true);
+  const [migrateBusy, setMigrateBusy] = useState(false);
+  const [migrateError, setMigrateError] = useState('');
+  const [migrateJobs, setMigrateJobs] = useState<MigrationJobProgress[]>([]);
   const [shareTarget, setShareTarget] = useState<{ type: 'file' | 'folder'; id: string; name: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  const migrateAbortRef = useRef(false);
 
   const filterPanelId = useId();
   const typeFilterId = useId();
@@ -191,6 +215,7 @@ export function FilesPage() {
   const sortSelectId = useId();
   const uploadDestId = useId();
   const moveSelectId = useId();
+  const migrateDestSelectId = useId();
 
   const { enqueueFiles } = useUploads();
   const { toast } = useToast();
@@ -400,6 +425,102 @@ export function FilesPage() {
     }
   };
 
+  const openMigrateModal = (targets: Array<{ id: string; name: string; storageAccountId: string }>) => {
+    migrateAbortRef.current = false;
+    setMigrateError('');
+    setMigrateJobs([]);
+    setMigrateDeleteSource(true);
+    setMigrateDestAccountId('');
+    setMigrateTargets(targets);
+  };
+
+  const closeMigrateModal = () => {
+    if (migrateBusy) return;
+    setMigrateTargets(null);
+    setMigrateJobs([]);
+    setMigrateError('');
+  };
+
+  const handleCancelMigration = async () => {
+    migrateAbortRef.current = true;
+    const pending = migrateJobs.filter((j) => j.status === 'queued' || j.status === 'copying');
+    for (const job of pending) {
+      try {
+        await apiRequest(`/api/migrations/${job.id}/cancel`, { method: 'POST' });
+      } catch {
+        // Best-effort cancellation
+      }
+    }
+  };
+
+  const handleMigrateSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!migrateTargets?.length || migrateBusy) return;
+    migrateAbortRef.current = false;
+    setMigrateBusy(true);
+    setMigrateError('');
+    setMigrateJobs([]);
+
+    try {
+      const nameById = new Map(migrateTargets.map((f) => [f.id, f.name]));
+      const created = await apiRequest<MigrationJobProgress[]>('/api/migrations', {
+        method: 'POST',
+        body: JSON.stringify({
+          fileIds: migrateTargets.map((f) => f.id),
+          destinationAccountId: migrateDestAccountId || null,
+          deleteSourceAfterVerify: migrateDeleteSource,
+        }),
+      });
+
+      if (created.length === 0) {
+        toast.info('Selected files already have active migration jobs.');
+        setMigrateTargets(null);
+        return;
+      }
+
+      const working = created.map((j) => ({ ...j, fileName: nameById.get(j.fileId) ?? 'File' }));
+      setMigrateJobs(working);
+
+      let completedCount = 0;
+      let failedCount = 0;
+
+      for (let i = 0; i < working.length; i++) {
+        if (migrateAbortRef.current) break;
+        let current = working[i];
+        while (current.status === 'queued' || current.status === 'copying') {
+          if (migrateAbortRef.current) break;
+          const updated = await apiRequest<MigrationJobProgress>(`/api/migrations/${current.id}/step`, {
+            method: 'POST',
+          });
+          current = { ...updated, fileName: current.fileName };
+          working[i] = current;
+          setMigrateJobs([...working]);
+        }
+        if (current.status === 'completed') completedCount += 1;
+        else if (current.status === 'failed') failedCount += 1;
+      }
+
+      await reloadAll();
+
+      if (failedCount > 0) {
+        setMigrateError(
+          `Migrated ${completedCount} of ${working.length} file(s); ${failedCount} failed (source files kept untouched).`,
+        );
+        toast.error(`${failedCount} migration(s) failed. Source files were kept untouched.`);
+      } else if (migrateAbortRef.current) {
+        toast.info(`Migration cancelled (${completedCount} completed).`);
+      } else {
+        toast.success(`Migrated ${completedCount} file${completedCount === 1 ? '' : 's'} successfully.`);
+        setMigrateTargets(null);
+        setMigrateJobs([]);
+      }
+    } catch (err) {
+      setMigrateError(err instanceof Error ? err.message : 'Failed to start file migration');
+    } finally {
+      setMigrateBusy(false);
+    }
+  };
+
   const handleClearFilters = () => {
     setSearchInput('');
     setDebouncedQuery('');
@@ -459,6 +580,12 @@ export function FilesPage() {
         label: 'Move',
         icon: FolderInput,
         onSelect: () => openMoveModal([file.id], file.folderId || ''),
+      },
+      {
+        label: 'Move to Drive',
+        icon: ArrowLeftRight,
+        onSelect: () =>
+          openMigrateModal([{ id: file.id, name: file.name, storageAccountId: file.storageAccountId }]),
       },
       {
         label: 'Rename',
@@ -1038,6 +1165,20 @@ export function FilesPage() {
               <span>Move</span>
             </Button>
             <Button
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                openMigrateModal(
+                  files
+                    .filter((f) => selectedIds.has(f.id))
+                    .map((f) => ({ id: f.id, name: f.name, storageAccountId: f.storageAccountId })),
+                )
+              }
+            >
+              <ArrowLeftRight className="w-4 h-4 text-cyan-500 shrink-0" aria-hidden="true" />
+              <span>Move to Drive</span>
+            </Button>
+            <Button
               variant="outline-danger"
               size="sm"
               onClick={() =>
@@ -1481,6 +1622,171 @@ export function FilesPage() {
               {moveBusy ? 'Moving...' : 'Move Here'}
             </Button>
           </div>
+        </form>
+      </Modal>
+      <Modal
+        open={Boolean(migrateTargets)}
+        onClose={closeMigrateModal}
+        title={
+          migrateTargets?.length === 1
+            ? `Move "${migrateTargets[0].name}" to Drive`
+            : `Move ${migrateTargets?.length ?? 0} File(s) to Drive`
+        }
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={(e) => void handleMigrateSubmit(e)} className="space-y-4">
+          {migrateError && <Alert tone="error">{migrateError}</Alert>}
+          {migrateJobs.length === 0 ? (
+            <>
+              <div>
+                <label
+                  htmlFor={migrateDestSelectId}
+                  className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1.5"
+                >
+                  Destination Google Drive
+                </label>
+                <select
+                  id={migrateDestSelectId}
+                  value={migrateDestAccountId}
+                  onChange={(e) => setMigrateDestAccountId(e.target.value)}
+                  disabled={migrateBusy}
+                  className="input-field py-2.5 min-h-[40px]"
+                >
+                  <option value="">Auto-route (best available)</option>
+                  {connectedAccounts
+                    .filter((acc) =>
+                      migrateTargets?.length === 1
+                        ? acc.id !== migrateTargets[0].storageAccountId
+                        : true,
+                    )
+                    .map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.displayName}
+                      </option>
+                    ))}
+                </select>
+                {connectedAccounts.length < 2 && (
+                  <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">
+                    Connect at least two enabled Google Drives to migrate files between accounts.
+                  </p>
+                )}
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={migrateDeleteSource}
+                  onChange={(e) => setMigrateDeleteSource(e.target.checked)}
+                  disabled={migrateBusy}
+                  className="mt-0.5 w-4 h-4 accent-indigo-600"
+                />
+                <span>
+                  Delete source copy after size/checksum verification and atomic database swap.
+                </span>
+              </label>
+
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={closeMigrateModal} disabled={migrateBusy}>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  loading={migrateBusy}
+                  disabled={connectedAccounts.length < 2}
+                >
+                  {migrateBusy ? 'Starting...' : 'Start Migration'}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <div className="space-y-3" aria-live="polite">
+              {(() => {
+                const totalBytes = migrateJobs.reduce((sum, j) => sum + j.totalBytes, 0);
+                const copiedBytes = migrateJobs.reduce(
+                  (sum, j) => sum + (j.status === 'completed' ? j.totalBytes : j.bytesCopied),
+                  0,
+                );
+                const doneCount = migrateJobs.filter((j) =>
+                  ['completed', 'failed', 'cancelled'].includes(j.status),
+                ).length;
+                const pct =
+                  totalBytes > 0
+                    ? Math.min(100, Math.round((copiedBytes / totalBytes) * 100))
+                    : migrateJobs.length > 0
+                      ? Math.round((doneCount / migrateJobs.length) * 100)
+                      : 0;
+                return (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-zinc-600 dark:text-zinc-400 tabular-nums">
+                      <span>
+                        {doneCount} / {migrateJobs.length} files
+                      </span>
+                      <span>
+                        {formatBytes(copiedBytes)} / {formatBytes(totalBytes)} ({pct}%)
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-valuenow={pct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label="Migration progress"
+                      className="h-2 rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden"
+                    >
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="max-h-48 overflow-y-auto divide-y divide-zinc-200/70 dark:divide-white/[0.06] text-xs">
+                {migrateJobs.map((job) => (
+                  <div key={job.id} className="py-2 space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-zinc-900 dark:text-zinc-100">
+                        {job.fileName ?? 'File'}
+                      </span>
+                      <Badge
+                        tone={
+                          job.status === 'completed'
+                            ? 'success'
+                            : job.status === 'failed'
+                              ? 'danger'
+                              : job.status === 'cancelled'
+                                ? 'neutral'
+                                : 'indigo'
+                        }
+                        className="capitalize shrink-0"
+                      >
+                        {job.status}
+                      </Badge>
+                    </div>
+                    {job.errorMessage && (
+                      <div className="text-[11px] text-rose-600 dark:text-rose-400 break-words">
+                        {job.errorMessage}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex justify-end gap-2">
+                {migrateBusy ? (
+                  <Button variant="outline-danger" onClick={() => void handleCancelMigration()}>
+                    Cancel
+                  </Button>
+                ) : (
+                  <Button variant="primary" onClick={closeMigrateModal}>
+                    Done
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
         </form>
       </Modal>
     </div>
