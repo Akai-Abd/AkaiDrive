@@ -88,7 +88,7 @@ sequenceDiagram
 
 ## 🧰 Tech Stack
 
-- **Frontend (`apps/web`)**: React 18, TypeScript, Vite 7, Tailwind CSS v4, React Router 7 (route-level code splitting), Framer Motion, Lucide Icons — minimalist zinc glass/bento UI with a static radial aurora backdrop, sticky top utility bar, `⌘K` command palette, Bento capacity summary, type-coded file badges, and hover-revealed card actions.
+- **Frontend (`apps/web`)**: React 18, TypeScript, Vite 7, Tailwind CSS v4, React Router 7 (route-level code splitting), Framer Motion (`<MotionConfig reducedMotion="user">`), Lucide Icons — unified `zinc` + `#09090b` design system with pre-paint `akaidrive_theme` initialization (`prefers-color-scheme` fallback), `.glass-panel` floating chrome vs. `.surface-card` inner surfaces, shared `components/ui/*` primitives, `ErrorBoundary`, `ToastContext`, grouped sidebar navigation (`Workspace`, `Infrastructure`, `Developer & Account`), `/logo.png` brand mark, `⌘K` command palette, modal focus trapping, skip-to-content link, and tabbed Settings.
 - **Backend & Edge Runtime (`apps/api`)**: Hono 4, Zod validation, WebCrypto (`PBKDF2`, `AES-256-GCM`, `HMAC-SHA256`, `SHA-256`), Cloudflare Workers + Workers Static Assets + Cron Triggers (`*/15 * * * *`).
 - **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`14` tables: `users`, `sessions`, `password_reset_tokens`, `settings`, `storage_accounts`, `routing_state`, `folders`, `files`, `uploads`, `api_keys`, `shares`, `permissions`, `activities`, `sync_jobs`).
 - **Shared Contract (`packages/shared`)**: Shared TypeScript domain types, preview MIME resolvers, and helpers.

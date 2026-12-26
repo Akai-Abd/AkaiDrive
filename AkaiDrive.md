@@ -23,7 +23,7 @@ Connect multiple Google Drive accounts into one intelligent storage platform.
 | Storage integrations | Google Drive (`drive.file` OAuth scope)          |
 | Authentication       | Email/password (`PBKDF2`), Google OAuth          |
 | Architecture         | Zero-disk 16 MiB chunked edge streaming          |
-| UI Design System     | Minimalist zinc glass/bento UI (`Tailwind v4`)   |
+| UI Design System     | Unified `zinc` + `#09090b` UI (`Tailwind v4`)    |
 | Primary objective    | Unified storage management                       |
 
 # **1. Executive Summary**
@@ -899,7 +899,7 @@ The system must support:
 
 - Rate limiting.
 - Optional password protection (minimum `8` characters).
-- Sandboxed inline preview headers (`Content-Security-Policy: sandbox` for non-PDF inline responses, unsafe XML/HTML/SVG MIME downgrades to `text/plain`, and iframe `sandbox=""` for text previews).
+- Sandboxed inline preview headers (`Content-Security-Policy: sandbox` for non-PDF inline responses and unsafe XML/HTML/SVG MIME downgrades to `text/plain`); `PublicSharePage` fetches text previews and renders them as escaped text inside a dark `<pre>` block instead of an iframe.
 - Expiration.
 - Revocation.
 - Access logging.
@@ -1124,44 +1124,49 @@ Administrators can configure the number of days trashed files remain recoverable
 
 ## **7.1 Application Navigation**
 
-Authenticated routes share a persistent shell (`Layout.tsx`) with a floating glassmorphic sidebar, a sticky top utility bar (active route title, `⌘K` Command Palette search trigger, Light/Dark theme toggle), a sidebar footer with user info and logout, and a bottom-right floating Upload Dock (`UploadContext`):
+Authenticated routes share a persistent shell (`Layout.tsx`) with a `/logo.png` brand mark, skip-to-content link, a floating glassmorphic sidebar (`h-14` header aligned with the sticky top utility bar), a `⌘K` Command Palette trigger (including `Activity`, Arrow/Enter keyboard selection, and live `/files?q=` sync even when already on `/files`), a Light/Dark theme toggle, a sidebar footer with user info and logout, global `ToastContext` notifications (`z-[60]`), and a bottom-right floating Upload Dock (`z-[25]`, strictly below mobile sidebar `z-40`, modals `z-50`, and toasts `z-[60]`, with a collapsed aggregate progress bar and `aria-live="polite"` status announcements):
 
-- `Dashboard` (`/`)
-- `My Files` (`/files`)
-- `Shared` (`/shared`)
-- `Recycle Bin` (`/recycle-bin`)
-- `Google Drives` (`/storage`)
-- `Activity` (`/activity`)
-- `API Keys` (`/api-keys`)
-- `Settings` (`/settings`)
+- **`Workspace`**: `Dashboard` (`/`), `My Files` (`/files`), `Shared` (`/shared`), `Recycle Bin` (`/recycle-bin`)
+- **`Infrastructure`**: `Google Drives` (`/storage`), `Activity` (`/activity`)
+- **`Developer & Account`**: `API Keys` (`/api-keys`), `Settings` (`/settings`)
 
-Standalone public/legal routes: `/login`, `/reset-password`, `/s/:token`, `/embed/:token`, `/privacy`, and `/terms`.
+Standalone public/legal routes (`/login`, `/reset-password`, `/s/:token`, `/embed/:token`, `/privacy`, and `/terms`) also use the `/logo.png` brand mark and `zinc` + `#09090b` styling.
 
 ## **7.2 Dashboard Layout**
 
-The dashboard (`DashboardPage.tsx`) uses a responsive Bento layout:
+The dashboard (`DashboardPage.tsx`) uses a consolidated responsive Bento layout:
 
-1. Bento Hero: Quick Upload dropzone (drag-and-drop or file picker) paired with a live `Pool Capacity` summary card and segmented multi-account storage bar.
-2. 4-column Bento KPI grid (`Known Capacity`, `Known Available`, `Managed Files`, `Google Drives`) with `tabular-nums`.
-3. `Storage Utilization` SVG donut chart paired with connected Google Drive account cards (per-account quota bar, status badge, freshness timestamp, and manual Refresh).
-4. `Recent Files` (inline preview trigger) and `Recent Activity` summary cards.
+1. Bento Hero: Quick Upload dropzone (drag-and-drop with `dragCounterRef` flicker-free depth tracking or file picker) paired with a single `Pool Capacity` summary and segmented multi-account storage bar.
+2. 4-column Bento KPI grid (`Known Capacity`, `Available Space`, `Managed Files`, `Google Drives`) with `tabular-nums`.
+3. `Connected Google Drives` grid with per-account quota bar, status badge, freshness timestamp, and manual Refresh.
+4. `Recent Files` (inline preview trigger) and `Recent Activity` (humanized action labels) summary cards.
 
-## **7.3 File Manager Layout**
+## **7.3 File Manager & Page Layouts**
 
 The file manager (`FilesPage.tsx`) includes:
 
-- Sticky top utility bar (`⌘K` global search) and breadcrumb navigation.
-- Upload destination selector (`Auto-route (policy)` or specific Drive account), `New Folder`, and `Upload` buttons, plus drag-and-drop and clipboard image paste (`Ctrl+V`).
-- Unified glass pill bar combining search, file type filter, Drive account filter, sort selector, and List/Grid view toggle.
+- Sticky top utility bar (`⌘K` global search with live `?q=` sync) and breadcrumb navigation.
+- Upload destination selector (`Auto-route (policy)` or specific Drive account), `New Folder`, and `Upload` buttons, plus flicker-free `dragCounterRef` drag-and-drop overlay and clipboard image paste (`Ctrl+V`).
+- Collapsible mobile filter controls combined with search, file type filter, Drive account filter, sort selector, and List/Grid view toggle.
 - Type-coded file icons (`getFileVisual` for image, video, audio, PDF, spreadsheet, archive, code/text, generic) across both List and Grid views.
-- Hover/focus-revealed secondary card actions on desktop (always visible on touch devices), bulk selection toolbar, server-side pagination, preview modal, share modal, and bottom-right upload dock.
+- Unified `DropdownMenu` overflow actions (including `Move` parity), touch-visible triggers without relying on `:hover`, `buildFolderPathOptions`-powered Move modal, bulk selection toolbar, server-side pagination, preview modal, share modal, and bottom-right upload dock.
+
+Other authenticated and public pages share the same primitives (`apps/web/src/components/ui/`: `Button`, `Badge`, `EmptyState`, `PageHeader`, `SkeletonBlock`, `TableSkeleton`, `CardGridSkeleton`, `DropdownMenu`, `Alert`) and `ErrorBoundary`:
+
+- `SharedPage` (`/shared`) and `PublicSharePage` (`/s/:token`, `/embed/:token`): `folderTrail` breadcrumbs (scoped per share token with stale-load abort handling), confirmation modals on revoke/leave, loading skeletons, dark `<pre>` text preview, and theme toggle.
+- `RecycleBinPage` (`/recycle-bin`): confirmation dialogs and partial-failure feedback for bulk permanent deletes.
+- `StorageAccountsPage` (`/storage`): decluttered Google Drive cards, `DropdownMenu` actions, routing priority hint, and sync history loading state.
+- `ActivityPage` (`/activity`): humanized action/summary labels and expandable formatted JSON details.
+- `ApiKeysPage` (`/api-keys`): confirmation modal on revoke, empty state, skeleton loading, and `copyToClipboard` fallback.
+- `SettingsPage` (`/settings`): WAI-ARIA tabbed layout (`Profile & Routing`, `Security`, and admin-only `Administration` with pending Drive approval badge).
 
 ## **7.4 Design Principles**
 
-- Minimalist zinc glass/bento surfaces (`bg-zinc-50 dark:bg-[#09090b]`) with hairline borders and a static radial aurora backdrop (no continuous GPU blur loops or 3D tilt/WebGL overhead).
+- Unified `zinc` + `#09090b` design system (`bg-zinc-50 dark:bg-[#09090b]`) with pre-paint `akaidrive_theme` script (`prefers-color-scheme` fallback) in `apps/web/index.html` and a static radial aurora backdrop (dead `animate-float-*` animations and 3D tilt/WebGL overhead removed).
+- `.glass-panel` blur is reserved for floating shell chrome (sidebar, header, upload dock, modals); inner cards, tables, and form controls use lighter `.surface-card`, `.surface-muted`, `.table-head`, and `.input-field` classes.
 - Restrained indigo-to-cyan accents reserved for primary CTAs, active nav pills, and progress indicators.
-- Desktop-first, responsive on mobile (`100dvh` drawers, zero horizontal overflow).
-- Accessible color contrast, focus-visible keyboard navigation, `prefers-reduced-motion` support, and Light/Dark theme persistence.
+- Desktop-first, responsive on mobile (`100dvh` drawers, `env(safe-area-inset-bottom)` safe-area handling, zero horizontal overflow).
+- Accessibility & motion: `<MotionConfig reducedMotion="user">`, skip-to-content link, modal focus traps/scroll lock/ARIA dialog semantics, WAI-ARIA tabs/menus/combobox, `aria-live="polite"` upload status and toasts, `htmlFor`/`id` bindings, `copyToClipboard` fallback, and Light/Dark theme persistence.
 
 # **8. System Architecture Requirements (Implemented)**
 
@@ -1721,7 +1726,7 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 
 | Area               | Implemented Choice                                       |
 | ------------------ | -------------------------------------------------------- |
-| Frontend           | React 18, TypeScript 5.7, Vite 7, Tailwind CSS v4, React Router 7, Framer Motion, Lucide Icons (Zinc Glass/Bento UI) |
+| Frontend           | React 18, TypeScript 5.7, Vite 7, Tailwind CSS v4, React Router 7, Framer Motion, Lucide Icons (Unified `zinc` + `#09090b` UI, `components/ui/*`, `ErrorBoundary`, `ToastContext`) |
 | Backend / Edge API | Hono 4 on Cloudflare Workers (`compatibilityDate: 2026-11-27`, `nodejs_compat`) |
 | Database & ORM     | Cloudflare D1 (SQLite, 14 tables) + Drizzle ORM 0.38     |
 | Background Jobs    | Cloudflare Cron Trigger (`*/15 * * * *`)                 |

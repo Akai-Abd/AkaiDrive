@@ -8,10 +8,19 @@ Release headings reflect the product release versions tracked in `AkaiDrive.md` 
 ## [Unreleased]
 
 ### Added
+- Pre-paint `akaidrive_theme` initialization script with `prefers-color-scheme` fallback in `apps/web/index.html` and surface/utility tokens (`.surface-card`, `.surface-muted`, `.table-head`, `.input-field`, `.safe-pt`, `.safe-pb`) in `apps/web/src/index.css`.
+- Shared UI primitives in `apps/web/src/components/ui/` (`Button`, `Badge`, `EmptyState`, `PageHeader`, `SkeletonBlock`, `TableSkeleton`, `CardGridSkeleton`, `DropdownMenu`, `Alert`), SPA `ErrorBoundary`, global `ToastContext` (`z-[60]`, `aria-live="polite"`), and pure helpers in `apps/web/src/lib/ui-helpers.ts` (`formatActivityAction`, `formatActivitySummary`, `buildFolderPathOptions`, `copyToClipboard`).
+- Skip-to-content link, `<MotionConfig reducedMotion="user">`, modal focus trapping/scroll lock/ARIA dialog semantics, WAI-ARIA tabs/menus/combobox, `aria-live="polite"` upload status announcements, and `htmlFor`/`id` bindings across `apps/web`.
 - `copy()` support on the storage provider interface and `GoogleDriveAdapter` (`apps/api/src/providers/types.ts`, `apps/api/src/providers/google-drive.ts`) for duplicating files on Google Drive.
 - Expanded regression test coverage across `audit-fixes.test.ts`, `security-and-recovery.test.ts`, and `sharing-and-fixes.test.ts`, bringing the Vitest suite from `9` files / `41` tests to `9` files / `49` tests.
 
 ### Changed
+- Unified all 12 web pages and shared components onto the `zinc` + `#09090b` design system, reserving `.glass-panel` blur for floating chrome/modals, using `/logo.png` consistently across shell/auth/public-share/legal pages, and standardizing canonical route labels (`Google Drives`, `Shared`, `Activity`).
+- Grouped sidebar navigation (`Workspace`, `Infrastructure`, `Developer & Account`) with `h-14` aligned header/sidebar chrome, moved the floating Upload Dock to `z-[25]` (below mobile sidebar `z-40`, modals `z-50`, and toasts `z-[60]`) with a collapsed aggregate progress bar, and upgraded `CommandPalette` to include `Activity`, Arrow/Enter navigation, and live `/files?q=` sync.
+- Consolidated `DashboardPage` to a single `Pool Capacity` hero, 4 KPI cards (`Known Capacity`, `Available Space`, `Managed Files`, `Google Drives`), `Connected Google Drives` grid, and humanized `Recent Activity` feed; removed the SVG donut chart.
+- Upgraded `FilesPage` with unified `DropdownMenu` actions (`Move` parity), touch-visible triggers, collapsible mobile filters, `dragCounterRef` flicker-free drag overlay, and `buildFolderPathOptions` Move modal.
+- Upgraded `SharedPage` and `PublicSharePage` with `folderTrail` breadcrumbs (scoped per token with stale-load aborts), confirmation dialogs, dark `<pre>` text preview (replacing iframe text previews), and theme toggle.
+- Upgraded `StorageAccountsPage` (decluttered cards, `DropdownMenu`, priority hint, sync history loading), `ActivityPage` (humanized labels, expandable formatted JSON details), `ApiKeysPage` (revoke confirmation, empty state, skeleton, `copyToClipboard` fallback), and `SettingsPage` (WAI-ARIA tabs: `Profile & Routing`, `Security`, admin-only `Administration` with pending Drive badge).
 - Enforced a minimum `8`-character password (up from `4`) for public share links in both API validation (`apps/api/src/routes/shares.ts`) and `ShareModal.tsx`.
 - Changed `files_storage_provider_id_idx` in `apps/api/src/db/schema.ts` to a `uniqueIndex` on `(storage_account_id, provider_file_id)`, generated Drizzle migration `apps/api/drizzle/0001_yummy_speed_demon.sql`, and applied it to local (`11111111-1111-4111-8111-111111111111`) and remote production (`akaidrive`) D1 databases after verifying zero duplicate rows.
 - Updated `save_both` conflict resolution in `apps/api/src/services/sync.ts` to create an independent provider copy via `adapter.copy(...)` instead of pointing two DB rows at the same `providerFileId`.
@@ -20,6 +29,7 @@ Release headings reflect the product release versions tracked in `AkaiDrive.md` 
 - Updated `UploadContext.tsx` retry flow to clear `cancelledRef`, reset `uploadId`, and best-effort cancel the previous upload session before re-queueing.
 
 ### Fixed
+- Handled partial failures in `RecycleBinPage` bulk permanent deletes with clear toast feedback, fixed drag-and-drop overlay flicker on `DashboardPage` and `FilesPage` via `dragCounterRef`, fixed `ToastContext` auto-dismiss timer races on child mount effects, and scoped `PublicSharePage` folder state to the active share token with abortable loads.
 - Scoped `DELETE /api/folders/:id` provider trashing to the folder owner's files (`eq(files.userId, userId)`) and detached collaborators' files to root (`folderId: null`) inside the same `db.batch` so deleting a folder never trashes or hides another user's Drive file (`apps/api/src/routes/files.ts`).
 - Moved the `round_robin` cursor upsert in `reserveDestinationAndCreateUpload` after the oversubscription backoff check so backed-off accounts do not advance `lastRoundRobinAccountId` (`apps/api/src/services/routing.ts`).
 - Guarded `finalizeUploadRecord` quota updates with `changes() > 0` inside `db.batch` and skipped quota deduction when a file already exists, preventing double quota subtraction under concurrent finalization (`apps/api/src/services/uploads.ts`).
@@ -36,6 +46,7 @@ Release headings reflect the product release versions tracked in `AkaiDrive.md` 
 - Filtered `getUserAccessForFolder` queries to non-null folder permissions and non-deleted owner folders (`apps/api/src/services/sharing.ts`).
 
 ### Removed
+- Removed dead `animate-float-*` animation classes and legacy `slate-*` / `#050816` styling across `apps/web/src/`.
 - Removed dead duplicate-file reference checks (`hasOtherFileReference`, `remoteDeletedKeys`, `otherRefs`/`sharedElsewhere`) from single/bulk permanent deletes and cron recycle-bin purge now that `files_storage_provider_id_idx` enforces uniqueness on `(storage_account_id, provider_file_id)` (`apps/api/src/routes/files.ts`, `apps/api/src/worker.ts`).
 
 ### Security
