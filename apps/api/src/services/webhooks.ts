@@ -355,7 +355,7 @@ export async function dispatchWebhookEvent(
   event: WebhookEventType,
   data: Record<string, unknown>,
   db: Database = getDb(),
-): Promise<void> {
+): Promise<number> {
   try {
     const hooks = await db
       .select()
@@ -365,13 +365,15 @@ export async function dispatchWebhookEvent(
     const matching = hooks.filter(
       (hook) => hook.isEnabled && Array.isArray(hook.eventsJson) && hook.eventsJson.includes(event),
     );
-    if (matching.length === 0) return;
+    if (matching.length === 0) return 0;
 
     await Promise.allSettled(matching.map((hook) => deliverWebhook(hook, event, data, db)));
+    return matching.length;
   } catch (err) {
     console.error(
       `Failed to dispatch webhook event "${event}" for user ${userId}:`,
       err instanceof Error ? err.message : String(err),
     );
+    return 0;
   }
 }

@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
 import { getEnv } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
@@ -135,53 +135,50 @@ export async function getUserAccessForFolder(
     return { folder, access: { role: 'owner', allowDownload: true, allowDelete: true } };
   }
 
-  // shortcut: loads active owner folders + user folder permissions once; switch to a SQLite WITH RECURSIVE CTE if accounts exceed ~10k folders.
-  const userPerms = await db
-    .select({
-      folderId: permissions.folderId,
-      role: permissions.role,
-      allowDownload: permissions.allowDownload,
-      allowDelete: permissions.allowDelete,
-    })
-    .from(permissions)
-    .where(and(eq(permissions.granteeUserId, userId), isNotNull(permissions.folderId)));
+  const rows = await db.all<{
+    role: 'viewer' | 'editor';
+    allowDownload: number | boolean;
+    allowDelete: number | boolean;
+  }>(sql`
+    WITH RECURSIVE ancestors(id, parent_id, depth, visited) AS (
+      SELECT ${folder.id}, ${folder.parentId}, 0, ',' || ${folder.id} || ','
+      UNION ALL
+      SELECT f.id, f.parent_id, a.depth + 1, a.visited || f.id || ','
+      FROM folders f
+      INNER JOIN ancestors a ON f.id = a.parent_id
+      WHERE a.parent_id IS NOT NULL
+        AND a.depth < 31
+        AND f.user_id = ${folder.userId}
+        AND f.deleted_at IS NULL
+        AND instr(a.visited, ',' || f.id || ',') = 0
+    )
+    SELECT
+      p.role AS role,
+      p.allow_download AS allowDownload,
+      p.allow_delete AS allowDelete
+    FROM ancestors a
+    INNER JOIN permissions p ON p.folder_id = a.id
+    WHERE p.grantee_user_id = ${userId}
+    ORDER BY
+      a.depth ASC,
+      CASE WHEN p.role = 'editor' THEN 0 ELSE 1 END ASC,
+      p.allow_delete DESC,
+      p.allow_download DESC
+    LIMIT 1
+  `);
 
-  if (userPerms.length === 0) return null;
+  const match = rows[0];
+  if (!match) return null;
 
-  const permByFolderId = new Map(userPerms.filter((p) => p.folderId).map((p) => [p.folderId!, p]));
-  const ownerFolders = await db
-    .select({ id: folders.id, parentId: folders.parentId })
-    .from(folders)
-    .where(and(eq(folders.userId, folder.userId), isNull(folders.deletedAt)));
-  const folderMap = new Map(ownerFolders.map((f) => [f.id, f]));
-
-  // Walk up ancestor IDs in memory (depth-capped to avoid cycles) and match closest folder permission
-  const chainIds: string[] = [folder.id];
-  let parentId = folder.parentId;
-  const seen = new Set<string>(chainIds);
-  while (parentId && chainIds.length < 32 && !seen.has(parentId)) {
-    seen.add(parentId);
-    const parent = folderMap.get(parentId);
-    if (!parent) break;
-    chainIds.push(parent.id);
-    parentId = parent.parentId;
-  }
-
-  for (const id of chainIds) {
-    const match = permByFolderId.get(id);
-    if (match) {
-      return {
-        folder,
-        access: {
-          role: match.role,
-          allowDownload: match.role === 'editor' ? true : match.allowDownload,
-          allowDelete: match.role === 'editor' ? match.allowDelete : false,
-        },
-      };
-    }
-  }
-
-  return null;
+  const role = match.role === 'editor' ? 'editor' : 'viewer';
+  return {
+    folder,
+    access: {
+      role,
+      allowDownload: role === 'editor' ? true : Boolean(match.allowDownload),
+      allowDelete: role === 'editor' ? Boolean(match.allowDelete) : false,
+    },
+  };
 }
 
 export async function getUserAccessForFile(

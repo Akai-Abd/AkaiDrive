@@ -105,12 +105,21 @@ vi.mock('../lib/activity.js', () => ({
   recordActivity: vi.fn(async () => undefined),
 }));
 
+import { createRequire } from 'node:module';
+import type { SQL } from 'drizzle-orm';
+import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { getPreviewKind, resolvePreviewMime } from '@akaidrive/shared';
 import { buildApp } from '../app.js';
+import type { Database } from '../db/index.js';
 import { encryptSecret, hashPassword } from '../lib/crypto.js';
 import { escapeIlike, isValidUuid } from '../lib/validation.js';
 import { GoogleDriveAdapter } from '../providers/google-drive.js';
-import { signShareUnlockCookie, verifyShareUnlockCookie, buildFileStreamResponse } from '../services/sharing.js';
+import {
+  buildFileStreamResponse,
+  getUserAccessForFolder,
+  signShareUnlockCookie,
+  verifyShareUnlockCookie,
+} from '../services/sharing.js';
 import type { AppHono } from '../types/hono.js';
 
 async function injectReq(
@@ -800,5 +809,162 @@ describe('Validation, Drive retry, and Sharing integration', () => {
     expect(res.statusCode).toBe(302);
     expect(res.headers.location).toContain('error=unverified_google_email');
     expect(res.cookies.some((c) => c.name === 'akd_session')).toBe(false);
+  });
+
+  it('should resolve inherited folder permissions via recursive CTE with exact precedence and cycle safety', async () => {
+    const req = createRequire(import.meta.url);
+    const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite');
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(`
+      CREATE TABLE folders (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        parent_id TEXT,
+        name TEXT NOT NULL,
+        color TEXT,
+        icon TEXT,
+        deleted_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE permissions (
+        id TEXT PRIMARY KEY,
+        file_id TEXT,
+        folder_id TEXT,
+        grantee_user_id TEXT NOT NULL,
+        invited_by_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        allow_download INTEGER NOT NULL DEFAULT 1,
+        allow_delete INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+    `);
+
+    const now = Date.now();
+    const insertFolder = sqlite.prepare(
+      'INSERT INTO folders (id, user_id, parent_id, name, deleted_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insertPerm = sqlite.prepare(
+      'INSERT INTO permissions (id, file_id, folder_id, grantee_user_id, invited_by_id, role, allow_download, allow_delete, created_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)',
+    );
+
+    const owner = 'owner-1';
+    const otherOwner = 'owner-2';
+    const grantee = 'user-grantee';
+
+    // Hierarchy: root -> mid -> child -> leaf
+    insertFolder.run('f-root', owner, null, 'Root', null, now, now);
+    insertFolder.run('f-mid', owner, 'f-root', 'Mid', null, now, now);
+    insertFolder.run('f-child', owner, 'f-mid', 'Child', null, now, now);
+    insertFolder.run('f-leaf', owner, 'f-child', 'Leaf', null, now, now);
+
+    // Deleted ancestor breaks inheritance
+    insertFolder.run('f-del-parent', owner, 'f-root', 'DeletedParent', now, now, now);
+    insertFolder.run('f-under-del', owner, 'f-del-parent', 'UnderDeleted', null, now, now);
+
+    // Foreign owner ancestor breaks inheritance
+    insertFolder.run('f-foreign-parent', otherOwner, null, 'Foreign', null, now, now);
+    insertFolder.run('f-under-foreign', owner, 'f-foreign-parent', 'UnderForeign', null, now, now);
+
+    // Cycle: cyc-a <-> cyc-b
+    insertFolder.run('f-cyc-a', owner, 'f-cyc-b', 'CycleA', null, now, now);
+    insertFolder.run('f-cyc-b', owner, 'f-cyc-a', 'CycleB', null, now, now);
+
+    // Deep chain exceeding depth cap (32 nodes: d-0 .. d-32, parent is d-(i+1))
+    for (let i = 32; i >= 0; i -= 1) {
+      insertFolder.run(`f-d-${i}`, owner, i < 32 ? `f-d-${i + 1}` : null, `D${i}`, null, now, now);
+    }
+
+    // Permissions
+    insertPerm.run('p-root', 'f-root', grantee, owner, 'editor', 0, 1, now);
+    insertPerm.run('p-mid', 'f-mid', grantee, owner, 'viewer', 0, 1, now);
+    insertPerm.run('p-leaf-viewer', 'f-leaf', grantee, owner, 'viewer', 1, 0, now);
+    insertPerm.run('p-leaf-editor', 'f-leaf', grantee, owner, 'editor', 0, 0, now);
+    insertPerm.run('p-foreign', 'f-foreign-parent', grantee, otherOwner, 'editor', 1, 1, now);
+    insertPerm.run('p-deep', 'f-d-32', grantee, owner, 'viewer', 1, 0, now);
+
+    const dialect = new SQLiteSyncDialect();
+    const toSqlParams = (params: unknown[]) =>
+      params.map((p) => (p instanceof Date ? p.getTime() : p)) as (string | number | null)[];
+
+    const realDb = {
+      select: () => ({
+        from: () => ({
+          where: (whereClause: SQL) => ({
+            limit: async (limitCount: number) => {
+              const compiled = dialect.sqlToQuery(whereClause);
+              const rows = sqlite
+                .prepare(`SELECT id, user_id, parent_id, name, color, icon, deleted_at, created_at, updated_at FROM folders WHERE ${compiled.sql} LIMIT ?`)
+                .all(...toSqlParams(compiled.params), limitCount) as Array<Record<string, unknown>>;
+              return rows.map((r) => ({
+                id: r.id,
+                userId: r.user_id,
+                parentId: r.parent_id,
+                name: r.name,
+                color: r.color,
+                icon: r.icon,
+                deletedAt: r.deleted_at ? new Date(Number(r.deleted_at)) : null,
+                createdAt: new Date(Number(r.created_at)),
+                updatedAt: new Date(Number(r.updated_at)),
+              }));
+            },
+          }),
+        }),
+      }),
+      all: async <T>(query: SQL): Promise<T[]> => {
+        const compiled = dialect.sqlToQuery(query);
+        return sqlite.prepare(compiled.sql).all(...toSqlParams(compiled.params)) as T[];
+      },
+    };
+
+    const db = realDb as unknown as Database;
+
+    // Owner always gets full owner access
+    expect((await getUserAccessForFolder(owner, 'f-child', db))?.access).toEqual({
+      role: 'owner',
+      allowDownload: true,
+      allowDelete: true,
+    });
+
+    // Root grant forces editor allowDownload=true and preserves allowDelete=true
+    expect((await getUserAccessForFolder(grantee, 'f-root', db))?.access).toEqual({
+      role: 'editor',
+      allowDownload: true,
+      allowDelete: true,
+    });
+
+    // Closest ancestor (f-mid viewer) overrides grandparent (f-root editor) and forces allowDelete=false
+    expect((await getUserAccessForFolder(grantee, 'f-child', db))?.access).toEqual({
+      role: 'viewer',
+      allowDownload: false,
+      allowDelete: false,
+    });
+
+    // Tie on same folder prefers editor over viewer
+    expect((await getUserAccessForFolder(grantee, 'f-leaf', db))?.access).toEqual({
+      role: 'editor',
+      allowDownload: true,
+      allowDelete: false,
+    });
+
+    // Deleted ancestor breaks inheritance to root
+    expect(await getUserAccessForFolder(grantee, 'f-under-del', db)).toBeNull();
+    // Deleted target folder returns null
+    expect(await getUserAccessForFolder(owner, 'f-del-parent', db)).toBeNull();
+    // Foreign owner ancestor breaks inheritance
+    expect(await getUserAccessForFolder(grantee, 'f-under-foreign', db)).toBeNull();
+    // Cycle terminates cleanly without matching non-existent permission
+    expect(await getUserAccessForFolder(grantee, 'f-cyc-a', db)).toBeNull();
+    // Unrelated user gets null
+    expect(await getUserAccessForFolder('stranger', 'f-root', db)).toBeNull();
+    // Depth 31 reaches f-d-32; depth 32 exceeds 32-node cap
+    expect((await getUserAccessForFolder(grantee, 'f-d-1', db))?.access).toEqual({
+      role: 'viewer',
+      allowDownload: true,
+      allowDelete: false,
+    });
+    expect(await getUserAccessForFolder(grantee, 'f-d-0', db)).toBeNull();
+
+    sqlite.close();
   });
 });

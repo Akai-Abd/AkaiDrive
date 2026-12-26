@@ -7,6 +7,9 @@ const mockState = vi.hoisted(() => ({
     getQuota: vi.fn(),
   })),
   sendMail: vi.fn(async (_to: string, _subject: string, _text: string) => true),
+  dispatchWebhookEvent: vi.fn(
+    async (_userId: string, _event: string, _data: Record<string, unknown>, _db?: unknown) => 0,
+  ),
   recordActivity: vi.fn(async (_input: Record<string, unknown>, _db?: unknown) => undefined),
   accountUpdates: [] as Array<{ id?: string; set: Record<string, unknown> }>,
   lastQuery: {
@@ -30,6 +33,15 @@ vi.mock('../lib/mailer.js', () => ({
 vi.mock('../lib/activity.js', () => ({
   recordActivity: (input: Record<string, unknown>, db?: unknown) =>
     mockState.recordActivity(input, db),
+}));
+
+vi.mock('../services/webhooks.js', () => ({
+  dispatchWebhookEvent: (
+    userId: string,
+    event: string,
+    data: Record<string, unknown>,
+    db?: unknown,
+  ) => mockState.dispatchWebhookEvent(userId, event, data, db),
 }));
 
 import { sql, type SQL } from 'drizzle-orm';
@@ -194,6 +206,7 @@ describe('quota-monitor', () => {
       orderBySql: '',
     };
     mockState.sendMail.mockResolvedValue(true);
+    mockState.dispatchWebhookEvent.mockResolvedValue(0);
   });
 
   it('should expose expected default constants', () => {
@@ -669,6 +682,108 @@ describe('quota-monitor', () => {
       expect(mockState.lastQuery.whereParams).toContain('auth_expired');
       expect(mockState.lastQuery.whereSql).toContain('"updated_at" < ?');
       expect(mockState.lastQuery.orderBySql).toContain("CASE WHEN \"storage_accounts\".\"status\" = 'connected' THEN 0 ELSE 1 END");
+    });
+
+    it('should still dispatch webhook and stamp lastAlertedAt when sendMail returns false', async () => {
+      const now = new Date('2026-12-27T12:00:00Z');
+      mockState.accounts = [
+        makeAccount({
+          id: 'acc-full',
+          displayName: 'Drive Full',
+          lowSpaceAlertPct: 90,
+          lastAlertedAt: null,
+        }),
+      ];
+      mockState.adapterFactory.mockResolvedValue({
+        getQuota: vi.fn(async () => ({
+          isKnown: true,
+          totalBytes: 1000,
+          usedBytes: 950,
+          availableBytes: 50,
+          source: 'provider',
+        })),
+      });
+      mockState.sendMail.mockResolvedValueOnce(false);
+      mockState.dispatchWebhookEvent.mockResolvedValueOnce(1);
+
+      const db = createMockDb();
+      const result = await refreshStaleAccountQuotas({ now }, db);
+
+      expect(result).toEqual({ refreshed: 1, failed: 0, alerted: 1 });
+      expect(mockState.sendMail).toHaveBeenCalledTimes(1);
+      expect(mockState.dispatchWebhookEvent).toHaveBeenCalledWith(
+        'user-1',
+        'storage.low_quota',
+        expect.objectContaining({
+          accountId: 'acc-full',
+          displayName: 'Drive Full',
+          quotaTotalBytes: 1000,
+          quotaUsedBytes: 950,
+          lowSpaceAlertPct: 90,
+        }),
+        db,
+      );
+      expect(mockState.accountUpdates).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ set: expect.objectContaining({ lastAlertedAt: now }) }),
+        ]),
+      );
+    });
+
+    it('should still dispatch webhook and stamp lastAlertedAt when sendMail throws or owner email is missing', async () => {
+      const now = new Date('2026-12-27T12:00:00Z');
+      const expiredAcc = makeAccount({
+        id: 'acc-exp',
+        displayName: 'Drive Expired',
+        lastAlertedAt: null,
+      });
+      mockState.accounts = [expiredAcc];
+      mockState.adapterFactory.mockResolvedValue({
+        getQuota: vi.fn(async () => {
+          const err = new Error('invalid_grant');
+          (err as Error & { isAuthExpired?: boolean }).isAuthExpired = true;
+          throw err;
+        }),
+      });
+      mockState.sendMail.mockRejectedValueOnce(new Error('Webhook 429'));
+      mockState.dispatchWebhookEvent.mockResolvedValueOnce(1);
+
+      const db = createMockDb();
+      const throwRes = await refreshStaleAccountQuotas({ now }, db);
+
+      expect(throwRes).toEqual({ refreshed: 0, failed: 1, alerted: 1 });
+      expect(mockState.dispatchWebhookEvent).toHaveBeenCalledWith(
+        'user-1',
+        'storage.auth_expired',
+        expect.objectContaining({ accountId: 'acc-exp' }),
+        db,
+      );
+      expect(mockState.accountUpdates).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ set: expect.objectContaining({ lastAlertedAt: now }) }),
+        ]),
+      );
+
+      mockState.accountUpdates = [];
+      mockState.dispatchWebhookEvent.mockClear();
+      mockState.sendMail.mockClear();
+      mockState.usersById.clear();
+      mockState.dispatchWebhookEvent.mockResolvedValueOnce(1);
+
+      const noOwnerRes = await refreshStaleAccountQuotas({ now }, db);
+      expect(noOwnerRes).toEqual({ refreshed: 0, failed: 1, alerted: 1 });
+      expect(mockState.sendMail).not.toHaveBeenCalled();
+      expect(mockState.dispatchWebhookEvent).toHaveBeenCalledWith(
+        'user-1',
+        'storage.auth_expired',
+        expect.objectContaining({ accountId: 'acc-exp' }),
+        db,
+      );
+      expect(mockState.accountUpdates).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ set: expect.objectContaining({ lastAlertedAt: now }) }),
+        ]),
+      );
     });
   });
 });

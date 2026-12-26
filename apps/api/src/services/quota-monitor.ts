@@ -1,6 +1,5 @@
 import type { ProviderStatus } from '@akaidrive/shared';
 import { and, asc, eq, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
-import { scheduleBackground } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
 import { storageAccounts, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
@@ -122,35 +121,58 @@ async function dispatchAlertIfNeeded(
     return false;
   }
 
+  const eventName =
+    decision.reason === 'auth_expired' ? 'storage.auth_expired' : 'storage.low_quota';
+
+  let emailSent = false;
   const [owner] = await db
     .select({ id: users.id, email: users.email })
     .from(users)
     .where(eq(users.id, account.userId))
     .limit(1);
 
-  if (!owner?.email) {
-    return false;
+  if (owner?.email) {
+    const { subject, text } = buildAlertEmail(
+      account,
+      decision.reason,
+      state.quotaTotalBytes,
+      state.quotaUsedBytes,
+    );
+
+    try {
+      emailSent = await sendMail(owner.email, subject, text);
+    } catch (err) {
+      console.error(
+        `Failed to send ${decision.reason} alert for storage account ${account.id}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
-  const { subject, text } = buildAlertEmail(
-    account,
-    decision.reason,
-    state.quotaTotalBytes,
-    state.quotaUsedBytes,
-  );
-
-  let sent = false;
+  let webhookCount = 0;
   try {
-    sent = await sendMail(owner.email, subject, text);
+    webhookCount = await dispatchWebhookEvent(
+      account.userId,
+      eventName,
+      {
+        accountId: account.id,
+        displayName: account.displayName,
+        accountEmail: account.accountEmail,
+        quotaTotalBytes: state.quotaTotalBytes,
+        quotaUsedBytes: state.quotaUsedBytes,
+        lowSpaceAlertPct: account.lowSpaceAlertPct,
+      },
+      db,
+    );
   } catch (err) {
     console.error(
-      `Failed to send ${decision.reason} alert for storage account ${account.id}:`,
+      `Failed to dispatch ${eventName} webhook for storage account ${account.id}:`,
       err instanceof Error ? err.message : String(err),
     );
-    return false;
   }
 
-  if (!sent) {
+  const webhookSent = webhookCount > 0;
+  if (!emailSent && !webhookSent) {
     return false;
   }
 
@@ -165,7 +187,7 @@ async function dispatchAlertIfNeeded(
   await recordActivity(
     {
       userId: account.userId,
-      action: decision.reason === 'auth_expired' ? 'storage.auth_expired' : 'storage.low_quota',
+      action: eventName,
       resourceType: 'storage_account',
       resourceId: account.id,
       status: decision.reason === 'auth_expired' ? 'failure' : 'success',
@@ -173,25 +195,11 @@ async function dispatchAlertIfNeeded(
         reason: decision.reason,
         displayName: account.displayName,
         lowSpaceAlertPct: account.lowSpaceAlertPct,
+        emailSent,
+        webhookDispatched: webhookCount,
       },
     },
     db,
-  );
-
-  scheduleBackground(
-    dispatchWebhookEvent(
-      account.userId,
-      decision.reason === 'auth_expired' ? 'storage.auth_expired' : 'storage.low_quota',
-      {
-        accountId: account.id,
-        displayName: account.displayName,
-        accountEmail: account.accountEmail,
-        quotaTotalBytes: state.quotaTotalBytes,
-        quotaUsedBytes: state.quotaUsedBytes,
-        lowSpaceAlertPct: account.lowSpaceAlertPct,
-      },
-      db,
-    ),
   );
 
   return true;

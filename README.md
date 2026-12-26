@@ -39,13 +39,13 @@
 
 | Area | Capabilities |
 | :--- | :--- |
-| 🧠 **Smart Upload Routing** | Automatic destination selection using **`most_available`**, **`round_robin`**, or **`priority`** policies, per-user reserve thresholds (`minFreeReserveBytes`), and live capacity reservations across concurrent uploads. |
-| ⚡ **Unlimited Chunked Streaming** | Browser slices files into **`16 MiB`** chunks (`256 KiB`-aligned) and streams them straight through Workers memory to Google Drive Resumable Uploads (`MAX_UPLOAD_SIZE=0`), bypassing Cloudflare's 100 MB per-request cap with automatic transient retries. |
-| 📂 **Virtual File & Folder Mesh** | Nested virtual folders across underlying Google Drives, search & filter (name, MIME, extension, size, date, account), type-coded file icons, inline media/code/PDF previews, HTTP Range streaming, `⌘K` command palette, bulk move/trash/restore/delete, and Recycle Bin auto-purge. |
-| 🔐 **Security & Auth** | Email/password (`PBKDF2-SHA256`), **Google OAuth** sign-in, encrypted OAuth refresh tokens (**`AES-256-GCM`**), HTTP-only `SameSite=Lax` sessions, CSRF Origin enforcement, and Cloudflare Cache API rate limiting (`429`). |
-| 🤝 **Sharing & RBAC** | Public share links (optional min 8-char password protection, expiration, download toggles, sandboxed inline previews), private user folder/file permissions (`viewer` / `editor` with recursive inheritance), admin user management, and Google Drive access approvals. |
-| 🛠️ **Developer Upload API** | Scoped bearer API keys (`akd_live_...`, SHA-256 hashed) with **`POST /api/v1/uploads`** for automated scripts and backups. |
-| 🔄 **Sync, Cron & Email** | On-demand Google Drive change-cursor sync with conflict detection, 15-minute Cloudflare Cron Trigger (`reconcileStaleUploads`, `cleanupExpiredUploads`, `recoverStaleSyncs`, `purgeExpiredRecycleBin`), and zero-cost Gmail delivery via Google Apps Script webhook. |
+| 🧠 **Smart Upload Routing & Failover** | Automatic destination selection using **`most_available`**, **`round_robin`**, or **`priority`** policies, conditional **routing rules** (folder/MIME/extension/size overrides), per-user reserve thresholds (`minFreeReserveBytes`), live capacity reservations across concurrent uploads, and automatic upload failover when auto-routed (preserving manual Drive pins). |
+| ⚡ **Unlimited Chunked Streaming** | Shared chunk uploader (`chunk-uploader.ts`) slices files into **`16 MiB`** chunks (`256 KiB`-aligned) and streams them straight through Workers memory to Google Drive Resumable Uploads (`MAX_UPLOAD_SIZE=0`), bypassing Cloudflare's 100 MB per-request cap with automatic transient retries and failover. |
+| 📂 **Virtual File & Folder Mesh** | Nested virtual folders across underlying Google Drives, folder uploads (`POST /api/folders/ensure-path`), zero-buffer streaming **ZIP STORE** downloads (folders, selected files, public folder shares; up to 200 files / 2 GiB), checksum-based **duplicate detection & advisor**, cross-account streaming **file migration & Drive evacuation**, search & filter (name, MIME, extension, size, date, account), type-coded file icons, inline media/code/PDF previews, HTTP Range streaming, `⌘K` command palette, bulk move/trash/restore/delete, and Recycle Bin auto-purge. |
+| 🔐 **Security & Auth** | Email/password (`PBKDF2-SHA256`), **Google OAuth** sign-in, encrypted OAuth refresh tokens & webhook signing secrets (**`AES-256-GCM`**), HTTP-only `SameSite=Lax` sessions, CSRF Origin enforcement, SSRF-guarded outbound webhooks, and Cloudflare Cache API rate limiting (`429`). |
+| 🤝 **Sharing, Drop-Zones & RBAC** | Public share links (optional min 8-char password protection, expiration, `maxDownloads`, access analytics, download toggles, folder ZIP downloads, sandboxed inline previews), reverse share **file-request drop-zones** (`/r/:token`, upload-only mode with size/budget caps), private user folder/file permissions (`viewer` / `editor` with recursive SQLite CTE inheritance), admin user management, and Google Drive access approvals. |
+| 🛠️ **Developer API & Webhooks** | Scoped bearer API keys (`akd_live_...`, SHA-256 hashed; `files:read`, `files:write`, `files:delete`, optional folder pinning) with full chunked CRUD **`/api/v1/*`** endpoints, plus **`HMAC-SHA256`-signed outbound webhooks** (`file.uploaded`, `upload.failed`, `sync.conflict`, `storage.auth_expired`, `storage.low_quota`, `request.uploaded`) with SSRF validation and delivery logs. |
+| 🔄 **Sync, Cron & Monitoring** | On-demand and scheduled Google Drive change-cursor sync with conflict detection, 15-minute Cloudflare Cron Trigger (`reconcileStaleUploads`, `cleanupExpiredUploads`, `recoverStaleSyncs`, `refreshStaleAccountQuotas`, `runScheduledSyncs`, `purgeExpiredRecycleBin`), debounced 24h low-quota / `auth_expired` alerts (email + webhook), and zero-cost Gmail delivery via Google Apps Script webhook. |
 
 ---
 
@@ -55,10 +55,11 @@
 flowchart LR
   User["Browser SPA (React 18 + Tailwind v4)"] -->|16 MiB Chunks / Range| Worker["Cloudflare Worker (Hono API + Static Assets)"]
   APIClient["External API Client (akd_live_...)"] -->|Bearer Auth| Worker
-  Worker -->|Drizzle ORM| D1[("Cloudflare D1 (SQLite - 14 Tables)")]
+  Worker -->|Drizzle ORM| D1[("Cloudflare D1 (SQLite - 18 Tables)")]
   Worker -->|Edge Throttle| Cache["Cloudflare Cache API Rate Limiter"]
   Worker -->|Zero-Buffer Stream| Drive["Google Drive API v3 (drive.file Scope)"]
   Worker -->|Transactional Email| Mail["Google Apps Script Mailer"]
+  Worker -->|HMAC-SHA256 / SSRF Guard| Hooks["Outbound Webhooks"]
   Cron["Cron Trigger (*/15 * * * *)"] --> Worker
 ```
 
@@ -90,9 +91,9 @@ sequenceDiagram
 
 - **Frontend (`apps/web`)**: React 18, TypeScript, Vite 7, Tailwind CSS v4, React Router 7 (route-level code splitting), Framer Motion (`<MotionConfig reducedMotion="user">`), Lucide Icons — unified `zinc` + `#09090b` design system with pre-paint `akaidrive_theme` initialization (`prefers-color-scheme` fallback), `.glass-panel` floating chrome vs. `.surface-card` inner surfaces, shared `components/ui/*` primitives, `ErrorBoundary`, `ToastContext`, grouped sidebar navigation (`Workspace`, `Infrastructure`, `Developer & Account`), `/logo.png` brand mark, `⌘K` command palette, modal focus trapping, skip-to-content link, and tabbed Settings.
 - **Backend & Edge Runtime (`apps/api`)**: Hono 4, Zod validation, WebCrypto (`PBKDF2`, `AES-256-GCM`, `HMAC-SHA256`, `SHA-256`), Cloudflare Workers + Workers Static Assets + Cron Triggers (`*/15 * * * *`).
-- **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`14` tables: `users`, `sessions`, `password_reset_tokens`, `settings`, `storage_accounts`, `routing_state`, `folders`, `files`, `uploads`, `api_keys`, `shares`, `permissions`, `activities`, `sync_jobs`).
-- **Shared Contract (`packages/shared`)**: Shared TypeScript domain types, preview MIME resolvers, and helpers.
-- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`9` test suites / `60` unit & integration tests).
+- **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`18` tables: `users`, `sessions`, `password_reset_tokens`, `settings`, `storage_accounts`, `routing_state`, `folders`, `files`, `uploads`, `api_keys`, `shares`, `permissions`, `activities`, `sync_jobs`, `migration_jobs`, `routing_rules`, `webhooks`, `webhook_deliveries`).
+- **Shared Contract (`packages/shared`)**: Shared TypeScript domain types (`ApiKeyScope`, `ShareMode`, `MigrationJobStatus`, `WebhookEventType`, etc.), preview MIME resolvers, and helpers.
+- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`18` test suites / `161` unit & integration tests).
 
 ---
 
@@ -101,7 +102,7 @@ sequenceDiagram
 ```text
 AkaiDrive/
 ├── apps/
-│   ├── api/                 # Hono API, D1 schema/migrations (14 tables), routing/sync/upload services & Vitest tests
+│   ├── api/                 # Hono API, D1 schema/migrations (18 tables), routing/sync/upload/migration/webhook services & Vitest tests
 │   └── web/                 # React SPA (12 pages), cloudflare.config.ts, Vite build & public assets
 ├── packages/
 │   └── shared/              # Shared TypeScript types and MIME/preview utilities
@@ -162,11 +163,14 @@ npm run dev
 | `/api/health` | Worker health check |
 | `/api/auth/*` | Register, login, logout, session `/me`, `/public-config`, Google OAuth `/google/start` & `/callback`, email verify, password reset, user preferences |
 | `/api/dashboard` & `/api/activities` | Pool overview, per-account utilization, recent files, activity feed & clearing |
-| `/api/storage-accounts/*` | Request Drive access, list/update/disconnect accounts, test connection, refresh quota, Drive sync & job history |
-| `/api/uploads/*` | `init`, chunked `PUT /:id/chunk` (`16 MiB` slices), `stream`, `cancel`, `retry` |
-| `/api/files/*` & `/api/folders/*` | Paginated search/filtering, Range downloads/previews, bulk actions, trash/restore, conflict resolution |
-| `/api/shares/*` & `/api/public/shares/:token` | Password-locked or open public links, private folder permissions, shared browser |
-| `/api/v1/uploads` & `/api/api-keys` | Programmatic bearer-key uploads (`akd_live_...`) |
+| `/api/storage-accounts/*` | Request Drive access, list/update (incl. `lowSpaceAlertPct`)/disconnect accounts, test connection, refresh quota, Drive sync & job history, `POST /:id/evacuate` |
+| `/api/uploads/*` | `init` (with failover support), chunked `PUT /:id/chunk` (`16 MiB` slices), `cancel`, `retry` |
+| `/api/files/*` & `/api/folders/*` | Paginated search/filtering, Range downloads/previews, bulk actions, trash/restore, conflict resolution, `GET /api/files/duplicates`, `POST /api/files/check-duplicate`, `POST /api/folders/ensure-path`, `GET /api/folders/:id/download`, `POST /api/files/download-zip` |
+| `/api/migrations/*` | Queue, list, chunk-step (`POST /:id/step`), and cancel cross-account streaming file migrations |
+| `/api/routing-rules/*` | List, create, update, and delete conditional upload routing rules (folder/MIME/extension/size) |
+| `/api/webhooks/*` | CRUD, test ping (`POST /:id/test`), and delivery history logs for `HMAC-SHA256`-signed outbound webhooks |
+| `/api/shares/*`, `/api/public/shares/:token*` & `/api/public/requests/:token/*` | Password-locked or open public links (incl. `maxDownloads`, access analytics, `/download-zip`), upload-only drop-zone requests (`/r/:token`: `init`, `chunk/:uploadId`, `cancel/:uploadId`), private folder permissions, shared browser |
+| `/api/v1/*` & `/api/api-keys` | Scoped & optional folder-pinned bearer-key API (`akd_live_...`): `POST /uploads`, `POST /uploads/init`, `PUT /uploads/:id/chunk`, `GET /files`, `GET /files/:id/content`, `DELETE /files/:id`, `POST /folders` |
 | `/api/admin/*` | OAuth settings, recycle retention days, email verification toggle, user role/access management |
 
 ---
@@ -175,7 +179,7 @@ npm run dev
 
 ```bash
 npm run typecheck   # TypeScript checks across @akaidrive/shared, @akaidrive/api, @akaidrive/web
-npm test            # Vitest suite (9 files, 60 tests)
+npm test            # Vitest suite (18 files, 161 tests)
 npm run build       # @akaidrive/shared + Worker bundle + route-split SPA assets
 ```
 

@@ -327,7 +327,7 @@ describe('Outbound webhooks', () => {
 
       await expect(
         dispatchWebhookEvent(USER_ID, 'file.uploaded', { fileId: 'file-1' }),
-      ).resolves.toBeUndefined();
+      ).resolves.toBe(1);
 
       expect(mockState.insertValues).toHaveLength(1);
       expect(mockState.insertValues[0]).toMatchObject({
@@ -404,7 +404,7 @@ describe('Outbound webhooks', () => {
 
       await expect(
         dispatchWebhookEvent(USER_ID, 'file.uploaded', { fileId: 'file-1' }),
-      ).resolves.toBeUndefined();
+      ).resolves.toBe(1);
 
       expect(fetchMock).not.toHaveBeenCalled();
       expect(mockState.insertValues[0]).toMatchObject({
