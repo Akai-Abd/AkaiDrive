@@ -904,7 +904,7 @@ export function FilesPage() {
           {folders.map((folder, index) => (
             <div
               key={folder.id}
-              className="group relative hover:z-20 focus-within:z-20 min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card hover:border-indigo-400/50 transition-colors flex flex-col justify-between gap-2.5"
+              className="group relative hover:z-10 focus-within:z-20 min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card hover:border-indigo-400/50 transition-colors flex flex-col justify-between gap-2.5"
             >
               <div className="flex items-start justify-between gap-1">
                 <button
@@ -954,7 +954,7 @@ export function FilesPage() {
             return (
               <div
                 key={file.id}
-                className={`group relative hover:z-20 focus-within:z-20 min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card transition-colors flex flex-col justify-between gap-2.5 ${
+                className={`group relative hover:z-10 focus-within:z-20 min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card transition-colors flex flex-col justify-between gap-2.5 ${
                   isSelected
                     ? 'border-indigo-500/60 ring-1 ring-indigo-500/40'
                     : 'hover:border-indigo-400/50'

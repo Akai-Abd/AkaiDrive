@@ -110,6 +110,7 @@ export function SharedPage() {
     links: null,
     invited: null,
   });
+  const browsingFolderIdRef = useRef<string | null>(null);
   const folderReqIdRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -181,6 +182,7 @@ export function SharedPage() {
   }, [load]);
 
   useEffect(() => {
+    browsingFolderIdRef.current = browsingFolderId;
     if (browsingFolderId) {
       void loadFolder(browsingFolderId, { showSkeleton: true });
     } else {
@@ -530,10 +532,14 @@ export function SharedPage() {
                       className="hidden"
                       onChange={(e) => {
                         if (e.target.files?.length) {
+                          const targetFolderId = browseData.folder.id;
                           enqueueFiles(e.target.files, {
-                            folderId: browseData.folder.id,
-                            onDone: () =>
-                              void loadFolder(browseData.folder.id, { showSkeleton: false }),
+                            folderId: targetFolderId,
+                            onDone: () => {
+                              if (browsingFolderIdRef.current === targetFolderId) {
+                                void loadFolder(targetFolderId, { showSkeleton: false });
+                              }
+                            },
                           });
                           e.target.value = '';
                         }

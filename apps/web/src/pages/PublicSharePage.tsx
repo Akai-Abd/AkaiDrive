@@ -81,7 +81,9 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
     } catch (err) {
       if (controller.signal.aborted || requestId !== loadRequestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to open share link');
-      setData(null);
+      setData((prev) =>
+        folderId && prev && prev.type === 'folder' && !prev.locked ? prev : null,
+      );
     } finally {
       if (requestId === loadRequestIdRef.current) {
         setLoading(false);
@@ -179,6 +181,11 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
         <div className="glass-panel rounded-2xl p-8 max-w-md w-full text-center space-y-3">
           <h1 className="text-lg font-bold">Share Unavailable</h1>
           <Alert tone="error">{error || 'This link is invalid or expired.'}</Alert>
+          <div className="pt-1 flex justify-center">
+            <Button variant="secondary" size="sm" onClick={() => void load()}>
+              Retry
+            </Button>
+          </div>
         </div>
       </div>
     );
@@ -453,65 +460,86 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
               })}
             </nav>
 
-            <div className="divide-y divide-zinc-200/70 dark:divide-white/10">
-              {data.folders?.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() =>
-                    setFolderState((prev) => {
-                      const base = prev.token === token ? prev.trail : EMPTY_FOLDER_TRAIL;
-                      const existingIndex = base.findIndex((item) => item.id === f.id);
-                      const trail =
-                        existingIndex !== -1
-                          ? base.slice(0, existingIndex + 1)
-                          : [...base, { id: f.id, name: f.name }];
-                      return { token, trail };
-                    })
-                  }
-                  className="w-full py-2.5 flex items-center gap-2.5 text-left hover:text-indigo-600 dark:hover:text-indigo-400 text-sm font-medium cursor-pointer"
-                >
-                  <Folder className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{f.name}</span>
-                </button>
-              ))}
-              {data.files?.map((f) => (
-                <div
-                  key={f.id}
-                  className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <FileIcon className="w-4 h-4 text-zinc-400 shrink-0" aria-hidden="true" />
-                    <span className="truncate font-medium">{f.name}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3 shrink-0 text-xs pl-6 sm:pl-0">
-                    <span className="text-zinc-500 dark:text-zinc-400">
-                      {formatBytes(f.sizeBytes)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setPreview(f)}
-                      className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5" aria-hidden="true" /> View
-                    </button>
-                    {data.allowDownload && (
-                      <a
-                        href={contentUrlFor(f.id, true)}
-                        className="inline-flex items-center gap-1 text-cyan-600 dark:text-cyan-400 hover:underline"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" /> Download
-                      </a>
-                    )}
-                  </div>
+            {error ? (
+              <div className="space-y-3 py-2">
+                <Alert tone="error">{error}</Alert>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setError('');
+                      setFolderState({ token, trail: EMPTY_FOLDER_TRAIL });
+                    }}
+                  >
+                    Back to root
+                  </Button>
+                  <Button variant="primary" size="sm" onClick={() => void load()}>
+                    Retry
+                  </Button>
                 </div>
-              ))}
-              {!data.folders?.length && !data.files?.length && (
-                <p className="py-8 text-center text-sm text-zinc-500 dark:text-zinc-400">
-                  This shared folder is empty.
-                </p>
-              )}
-            </div>
+              </div>
+            ) : (
+              <div className="divide-y divide-zinc-200/70 dark:divide-white/10">
+                {data.folders?.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() =>
+                      setFolderState((prev) => {
+                        const base = prev.token === token ? prev.trail : EMPTY_FOLDER_TRAIL;
+                        const existingIndex = base.findIndex((item) => item.id === f.id);
+                        const trail =
+                          existingIndex !== -1
+                            ? base.slice(0, existingIndex + 1)
+                            : [...base, { id: f.id, name: f.name }];
+                        return { token, trail };
+                      })
+                    }
+                    className="w-full py-2.5 flex items-center gap-2.5 text-left hover:text-indigo-600 dark:hover:text-indigo-400 text-sm font-medium cursor-pointer"
+                  >
+                    <Folder className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{f.name}</span>
+                  </button>
+                ))}
+                {data.files?.map((f) => (
+                  <div
+                    key={f.id}
+                    className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <FileIcon className="w-4 h-4 text-zinc-400 shrink-0" aria-hidden="true" />
+                      <span className="truncate font-medium">{f.name}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 shrink-0 text-xs pl-6 sm:pl-0">
+                      <span className="text-zinc-500 dark:text-zinc-400">
+                        {formatBytes(f.sizeBytes)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPreview(f)}
+                        className="inline-flex items-center gap-1 min-h-[40px] sm:min-h-0 px-2 sm:px-0 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" /> View
+                      </button>
+                      {data.allowDownload && (
+                        <a
+                          href={contentUrlFor(f.id, true)}
+                          className="inline-flex items-center gap-1 min-h-[40px] sm:min-h-0 px-2 sm:px-0 text-cyan-600 dark:text-cyan-400 hover:underline"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" /> Download
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {!data.folders?.length && !data.files?.length && (
+                  <p className="py-8 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                    This shared folder is empty.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

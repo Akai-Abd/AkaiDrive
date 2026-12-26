@@ -523,7 +523,7 @@ export function StorageAccountsPage() {
             return (
               <div
                 key={acc.id}
-                className="relative hover:z-20 focus-within:z-20 surface-card rounded-2xl p-4 sm:p-5 space-y-3 transition-colors hover:border-indigo-400/40 dark:hover:border-indigo-400/30"
+                className="relative hover:z-10 focus-within:z-20 surface-card rounded-2xl p-4 sm:p-5 space-y-3 transition-colors hover:border-indigo-400/40 dark:hover:border-indigo-400/30"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
                   <div className="space-y-1 min-w-0">

@@ -176,7 +176,7 @@ export function Layout() {
       {/* Floating Glassmorphic Sidebar */}
       <aside
         className={`fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] h-dvh px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] lg:py-3 flex flex-col transition-transform duration-300 lg:sticky lg:top-0 lg:w-64 lg:translate-x-0 ${
-          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+          sidebarOpen ? 'translate-x-0 visible' : '-translate-x-full invisible lg:visible'
         }`}
       >
         <div className="flex-1 flex flex-col rounded-2xl glass-panel overflow-hidden">
@@ -360,7 +360,7 @@ export function Layout() {
                 <button
                   type="button"
                   onClick={dismissCompleted}
-                  className="text-xs font-medium text-white hover:underline rounded px-1.5 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 cursor-pointer"
+                  className="inline-flex items-center justify-center min-h-[32px] text-xs font-medium text-white hover:underline rounded px-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 cursor-pointer"
                 >
                   Clear done
                 </button>
@@ -369,7 +369,7 @@ export function Layout() {
                   onClick={() => setPanelCollapsed((v) => !v)}
                   aria-label="Toggle upload panel"
                   aria-expanded={!panelCollapsed}
-                  className="p-1 rounded-lg hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 cursor-pointer"
+                  className="h-8 w-8 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 cursor-pointer"
                 >
                   {panelCollapsed ? (
                     <ChevronUp className="w-4 h-4" aria-hidden="true" />

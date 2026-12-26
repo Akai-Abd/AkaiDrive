@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { motion } from 'framer-motion';
 import { AlertCircle, Download, FileText, Loader2, Music, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { getPreviewKind } from '@akaidrive/shared';
@@ -90,7 +91,7 @@ export function FilePreviewModal({
     };
   }, [hasFile, fileId, contentUrl, kind]);
 
-  if (!file) return null;
+  if (!file || typeof document === 'undefined') return null;
 
   const isZoomedImage = kind === 'image' && zoomed && !mediaError;
 
@@ -126,7 +127,7 @@ export function FilePreviewModal({
     </div>
   );
 
-  return (
+  return createPortal(
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -319,6 +320,7 @@ export function FilePreviewModal({
           )}
         </div>
       </motion.div>
-    </motion.div>
+    </motion.div>,
+    document.body,
   );
 }
