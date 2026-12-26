@@ -209,7 +209,7 @@ export function ApiKeysPage() {
   -F "file=@archive.zip"`;
 
   const chunkedCurlSnippet = `# 1. Initialize upload (any file size, including > 100 MB)
-SIZE=$(wc -c < backup.tar.zst)
+SIZE=$(wc -c < backup.tar.zst | tr -d ' ')
 UPLOAD_ID=$(curl -sf -X POST ${origin}/api/v1/uploads/init \\
   -H "Authorization: Bearer YOUR_API_KEY" \\
   -H "Content-Type: application/json" \\
@@ -222,7 +222,7 @@ CHUNKS=(chunk_*)
 OFFSET=0
 for i in "\${!CHUNKS[@]}"; do
   FILE="\${CHUNKS[$i]}"
-  LEN=$(wc -c < "$FILE")
+  LEN=$(wc -c < "$FILE" | tr -d ' ')
   FINAL=$([ "$i" -eq $(( \${#CHUNKS[@]} - 1 )) ] && echo 1 || echo 0)
   curl -sf -X PUT "${origin}/api/v1/uploads/$UPLOAD_ID/chunk" \\
     -H "Authorization: Bearer YOUR_API_KEY" \\

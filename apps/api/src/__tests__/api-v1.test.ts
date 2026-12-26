@@ -1,12 +1,13 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
-import type { SQL } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import type { ApiKeyScope } from '@akaidrive/shared';
 import { resetEnvCacheForTest } from '../config/env.js';
 import {
   apiKeys as apiKeysTable,
   files as filesTable,
   folders as foldersTable,
+  passwordResetTokens as passwordResetTokensTable,
   sessions as sessionsTable,
   storageAccounts as accountsTable,
   uploads as uploadsTable,
@@ -116,6 +117,8 @@ const mockState = vi.hoisted(() => ({
   files: [] as MockFileRow[],
   uploads: [] as MockUploadRow[],
   accounts: [] as MockAccountRow[],
+  passwordResetTokens: [] as Array<Record<string, unknown>>,
+  dbOps: [] as Array<{ op: 'update' | 'delete'; table: string }>,
   initiateUploadCalls: [] as Array<Record<string, unknown>>,
   processUploadStreamCalls: [] as Array<{ uploadId: string; userId: string }>,
   processUploadChunkCalls: [] as Array<Record<string, unknown>>,
@@ -230,6 +233,21 @@ function evalPredicate(row: Record<string, unknown>, rawExpr: string, params: un
     return row[key] !== null && row[key] !== undefined;
   }
 
+  const subInMatch = expr.match(
+    /^(?:"[^"]+"\.)?"([^"]+)"\s+in\s*\(\s*select\s+"id"\s+from\s+"folders"\s+where\s+([\s\S]+)\)$/i,
+  );
+  if (subInMatch) {
+    const key = camelFromSnake(subInMatch[1]);
+    const subWhere = subInMatch[2];
+    const subStart = offset.i;
+    const subPlaceholders = countPlaceholders(subWhere);
+    const matchingIds = mockState.folders
+      .filter((f) => evalPredicate(f as unknown as Record<string, unknown>, subWhere, params, { i: subStart }))
+      .map((f) => f.id);
+    offset.i = subStart + subPlaceholders;
+    return row[key] !== null && row[key] !== undefined && matchingIds.includes(String(row[key]));
+  }
+
   const inMatch = expr.match(/^(?:"[^"]+"\.)?"([^"]+)"\s+in\s*\(([^)]*)\)$/i);
   if (inMatch) {
     const key = camelFromSnake(inMatch[1]);
@@ -250,6 +268,7 @@ function evalPredicate(row: Record<string, unknown>, rawExpr: string, params: un
     const right = target instanceof Date ? target.getTime() : target;
     if (op === '=') return left === right;
     if (op === '<>' || op === '!=') return left !== right;
+    if (left === null || left === undefined || right === null || right === undefined) return false;
     if (op === '>') return Number(left) > Number(right);
     if (op === '<') return Number(left) < Number(right);
     if (op === '>=') return Number(left) >= Number(right);
@@ -268,7 +287,20 @@ function getRowsForTable(table: unknown): Array<Record<string, unknown>> {
   if (table === filesTable) return mockState.files as unknown as Array<Record<string, unknown>>;
   if (table === uploadsTable) return mockState.uploads as unknown as Array<Record<string, unknown>>;
   if (table === accountsTable) return mockState.accounts as unknown as Array<Record<string, unknown>>;
+  if (table === passwordResetTokensTable) return mockState.passwordResetTokens;
   return [];
+}
+
+function getTableName(table: unknown): string {
+  if (table === usersTable) return 'users';
+  if (table === sessionsTable) return 'sessions';
+  if (table === apiKeysTable) return 'api_keys';
+  if (table === foldersTable) return 'folders';
+  if (table === filesTable) return 'files';
+  if (table === uploadsTable) return 'uploads';
+  if (table === accountsTable) return 'storage_accounts';
+  if (table === passwordResetTokensTable) return 'password_reset_tokens';
+  return 'unknown';
 }
 
 function projectRow(row: Record<string, unknown>, shape: Record<string, unknown> | undefined): Record<string, unknown> {
@@ -389,6 +421,12 @@ function makeSelectBuilder(shape?: Record<string, unknown>) {
       offsetVal = n;
       return builder;
     },
+    getSQL() {
+      const tableName = getTableName(table);
+      return whereArg
+        ? sql`select "id" from ${sql.raw(`"${tableName}"`)} where ${whereArg}`
+        : sql`select "id" from ${sql.raw(`"${tableName}"`)}`;
+    },
     then(onFulfilled: (val: unknown) => unknown, onRejected?: (err: unknown) => unknown) {
       return Promise.resolve(execute()).then(onFulfilled, onRejected);
     },
@@ -400,7 +438,8 @@ function resolveSetValue(val: unknown, currentVal: unknown): unknown {
   if (val && typeof val === 'object' && 'queryChunks' in (val as Record<string, unknown>)) {
     const compiled = dialect.sqlToQuery(val as SQL);
     if (/coalesce\((?:"api_keys"\.)?"revoked_at",\s*\?\)/i.test(compiled.sql)) {
-      return currentVal ?? new Date(Number(compiled.params[0]));
+      expect(typeof compiled.params[0]).toBe('number');
+      return currentVal ?? new Date(compiled.params[0] as number);
     }
     if (/coalesce\((?:"files"\.)?"original_folder_id",\s*(?:"files"\.)?"folder_id"\)/i.test(compiled.sql)) {
       return currentVal;
@@ -415,6 +454,7 @@ function makeUpdateBuilder(table: unknown) {
   let wantsReturning = false;
 
   const execute = () => {
+    mockState.dbOps.push({ op: 'update', table: getTableName(table) });
     const rows = getRowsForTable(table);
     const compiled = compileQuery(whereArg);
     const updated: Array<Record<string, unknown>> = [];
@@ -493,13 +533,62 @@ function makeInsertBuilder(table: unknown) {
   return builder;
 }
 
+function makeDeleteBuilder(table: unknown) {
+  let whereArg: unknown = null;
+  let wantsReturning = false;
+
+  const execute = () => {
+    mockState.dbOps.push({ op: 'delete', table: getTableName(table) });
+    const rows = getRowsForTable(table);
+    const compiled = compileQuery(whereArg);
+    const deleted: Array<Record<string, unknown>> = [];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (!evalPredicate(row, compiled.sql, compiled.params, { i: 0 })) continue;
+      if (
+        table === foldersTable &&
+        mockState.apiKeys.some((k) => k.scopedFolderId === row.id)
+      ) {
+        throw new Error('FOREIGN KEY constraint failed');
+      }
+      rows.splice(i, 1);
+      deleted.push({ ...row });
+    }
+    deleted.reverse();
+    return wantsReturning ? deleted : undefined;
+  };
+
+  const builder = {
+    where(w: unknown) {
+      whereArg = w;
+      return builder;
+    },
+    returning() {
+      wantsReturning = true;
+      return builder;
+    },
+    then(onFulfilled: (val: unknown) => unknown, onRejected?: (err: unknown) => unknown) {
+      return Promise.resolve(execute()).then(onFulfilled, onRejected);
+    },
+  };
+  return builder;
+}
+
 vi.mock('../db/index.js', () => ({
   getDb: () => ({
     select: (shape?: Record<string, unknown>) => makeSelectBuilder(shape),
     update: (table: unknown) => makeUpdateBuilder(table),
     insert: (table: unknown) => makeInsertBuilder(table),
-    batch: async (stmts: Array<Promise<unknown>>) => Promise.all(stmts),
+    delete: (table: unknown) => makeDeleteBuilder(table),
+    batch: async (stmts: Array<Promise<unknown>>) => {
+      const results: unknown[] = [];
+      for (const stmt of stmts) {
+        results.push(await stmt);
+      }
+      return results;
+    },
   }),
+  runWithDb: async (_db: unknown, fn: () => Promise<unknown>) => fn(),
 }));
 
 vi.mock('../services/uploads.js', async () => {
@@ -635,6 +724,7 @@ vi.mock('../providers/factory.js', () => ({
 }));
 
 import { buildApp } from '../app.js';
+import { purgeExpiredRecycleBin } from '../worker.js';
 
 const OWNER_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER_ID = '22222222-2222-4222-8222-222222222222';
@@ -743,6 +833,8 @@ describe('Developer API v1', () => {
     mockState.adapterDownloadImpl = null;
     mockState.adapterSetTrashedImpl = null;
     mockState.recordedActivities = [];
+    mockState.passwordResetTokens = [];
+    mockState.dbOps = [];
   });
 
   afterEach(() => {
@@ -764,6 +856,7 @@ describe('Developer API v1', () => {
     const body = (await res.json()) as { success: boolean; error: { code: string } };
     expect(body.success).toBe(false);
     expect(body.error.code).toBe('FORBIDDEN');
+    expect(mockState.apiKeys[0]?.lastUsedAt).toBeNull();
   });
 
   it('should reject DELETE /api/v1/files/:id outside scopedFolderId with 403', async () => {
@@ -1068,6 +1161,15 @@ describe('Developer API v1', () => {
     const listRootBody = (await listRoot.json()) as { data: { files: Array<{ id: string }> } };
     expect(listRootBody.data.files.map((f) => f.id)).toEqual([scopedFileId]);
 
+    const listEmptyQuery = await app.fetch(
+      new Request('https://cloudex.eu.cc/api/v1/files?folderId=', {
+        headers: { Authorization: `Bearer ${rawKey}` },
+      }),
+    );
+    expect(listEmptyQuery.status).toBe(200);
+    const listEmptyQueryBody = (await listEmptyQuery.json()) as { data: { files: Array<{ id: string }> } };
+    expect(listEmptyQueryBody.data.files.map((f) => f.id)).toEqual([scopedFileId]);
+
     const listChild = await app.fetch(
       new Request(`https://cloudex.eu.cc/api/v1/files?folderId=${CHILD_FOLDER_ID}`, {
         headers: { Authorization: `Bearer ${rawKey}` },
@@ -1237,5 +1339,70 @@ describe('Developer API v1', () => {
     const updatedKey = mockState.apiKeys.find((k) => k.id === pinnedKey.id)!;
     expect(updatedKey.scopedFolderId).toBeNull();
     expect(updatedKey.revokedAt).toBeInstanceOf(Date);
+  });
+
+  it('should clear scopedFolderId, bind numeric revokedAt, and delete expired folders in order during purgeExpiredRecycleBin', async () => {
+    const expiredFolderId = 'f6666666-6666-4666-8666-666666666666';
+    const recentTrashedFolderId = 'f7777777-7777-4777-8777-777777777777';
+    const expiredAt = new Date(Date.now() - 40 * 86_400_000);
+    const recentAt = new Date(Date.now() - 2 * 86_400_000);
+    mockState.folders.push(
+      {
+        id: expiredFolderId,
+        userId: OWNER_ID,
+        parentId: null,
+        name: 'Expired Folder',
+        color: null,
+        icon: null,
+        deletedAt: expiredAt,
+        createdAt: expiredAt,
+        updatedAt: expiredAt,
+      },
+      {
+        id: recentTrashedFolderId,
+        userId: OWNER_ID,
+        parentId: null,
+        name: 'Recent Folder',
+        color: null,
+        icon: null,
+        deletedAt: recentAt,
+        createdAt: recentAt,
+        updatedAt: recentAt,
+      },
+    );
+
+    const pinnedToExpired = await seedApiKey({
+      rawKey: 'akd_live_expiredpin0000000010',
+      scopesJson: ['files:read'],
+      scopedFolderId: expiredFolderId,
+    });
+    const pinnedToRecent = await seedApiKey({
+      rawKey: 'akd_live_recentpin00000000011',
+      scopesJson: ['files:read'],
+      scopedFolderId: recentTrashedFolderId,
+    });
+
+    await purgeExpiredRecycleBin();
+
+    const clearedKey = mockState.apiKeys.find((k) => k.id === pinnedToExpired.id)!;
+    expect(clearedKey.scopedFolderId).toBeNull();
+    expect(clearedKey.revokedAt).toBeInstanceOf(Date);
+
+    const untouchedKey = mockState.apiKeys.find((k) => k.id === pinnedToRecent.id)!;
+    expect(untouchedKey.scopedFolderId).toBe(recentTrashedFolderId);
+    expect(untouchedKey.revokedAt).toBeNull();
+
+    expect(mockState.folders.some((f) => f.id === expiredFolderId)).toBe(false);
+    expect(mockState.folders.some((f) => f.id === recentTrashedFolderId)).toBe(true);
+    expect(mockState.folders.some((f) => f.id === SCOPED_FOLDER_ID)).toBe(true);
+
+    const apiKeyUpdateIdx = mockState.dbOps.findIndex(
+      (op) => op.op === 'update' && op.table === 'api_keys',
+    );
+    const folderDeleteIdx = mockState.dbOps.findIndex(
+      (op) => op.op === 'delete' && op.table === 'folders',
+    );
+    expect(apiKeyUpdateIdx).toBeGreaterThanOrEqual(0);
+    expect(folderDeleteIdx).toBeGreaterThan(apiKeyUpdateIdx);
   });
 });

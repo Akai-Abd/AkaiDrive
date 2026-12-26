@@ -99,7 +99,8 @@ export function registerApiV1Routes(app: AppHono): void {
 
   app.get('/api/v1/files', requireApiKeyScope('files:read'), async (c) => {
     const q = c.req.query();
-    if (q.folderId && !isValidUuid(q.folderId)) {
+    const requestedFolderId = q.folderId?.trim() || undefined;
+    if (requestedFolderId && !isValidUuid(requestedFolderId)) {
       return c.json(
         { success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid folderId' } },
         400,
@@ -109,7 +110,7 @@ export function registerApiV1Routes(app: AppHono): void {
     const db = getDb();
     const user = c.get('authUser')!;
     const apiKeyFolderId = c.get('apiKeyFolderId') ?? null;
-    const targetFolderId = q.folderId ?? apiKeyFolderId;
+    const targetFolderId = requestedFolderId ?? apiKeyFolderId;
 
     if (apiKeyFolderId) {
       const allowed = await isTargetWithinApiKeyScope(user.id, targetFolderId, apiKeyFolderId, db);
@@ -229,7 +230,7 @@ export function registerApiV1Routes(app: AppHono): void {
     try {
       result = await adapter.download(file.providerFileId, rangeHeader, c.req.raw.signal);
     } catch (err) {
-      const status = (err as { statusCode?: number }).statusCode ?? 502;
+      const status = (err as { statusCode?: number }).statusCode === 404 ? 404 : 502;
       return c.json(
         {
           success: false,
@@ -238,7 +239,7 @@ export function registerApiV1Routes(app: AppHono): void {
             message: err instanceof Error ? err.message : 'Failed to fetch file from Google Drive',
           },
         },
-        status as 404 | 502,
+        status,
       );
     }
 
@@ -388,7 +389,8 @@ export function registerApiV1Routes(app: AppHono): void {
           403,
         );
       }
-    } else if (parentId) {
+    }
+    if (parentId) {
       const [parent] = await db
         .select({ id: folders.id })
         .from(folders)

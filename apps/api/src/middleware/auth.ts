@@ -258,8 +258,6 @@ export function requireApiKeyScope(scope: ApiKeyScope): MiddlewareHandler<HonoAp
     }
 
     const scopes = normalizeApiKeyScopes(row.scopesJson);
-    await db.update(apiKeys).set({ lastUsedAt: now }).where(eq(apiKeys.id, row.apiKeyId));
-
     if (!scopes.includes(scope)) {
       return c.json(
         {
@@ -269,6 +267,8 @@ export function requireApiKeyScope(scope: ApiKeyScope): MiddlewareHandler<HonoAp
         403,
       );
     }
+
+    await db.update(apiKeys).set({ lastUsedAt: now }).where(eq(apiKeys.id, row.apiKeyId));
 
     c.set('authUser', toAuthUser(row));
     c.set('authSource', 'api_key');

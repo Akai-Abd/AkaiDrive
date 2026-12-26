@@ -326,7 +326,7 @@ export function registerFileRoutes(app: AppHono): void {
         .update(apiKeys)
         .set({
           scopedFolderId: null,
-          revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now})`,
+          revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now.getTime()})`,
         })
         .where(inArray(apiKeys.scopedFolderId, folderIds)),
       // Detach collaborators' files to their root so deleting the folder never trashes or hides another user's Drive file.

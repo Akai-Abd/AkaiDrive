@@ -12,7 +12,7 @@ import type { WorkerBindings } from './types/hono.js';
 
 const app = buildApp();
 
-async function purgeExpiredRecycleBin(): Promise<void> {
+export async function purgeExpiredRecycleBin(): Promise<void> {
   const db = getDb();
   const now = new Date();
   const expired = await db
@@ -58,7 +58,7 @@ async function purgeExpiredRecycleBin(): Promise<void> {
       .update(apiKeys)
       .set({
         scopedFolderId: null,
-        revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now})`,
+        revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now.getTime()})`,
       })
       .where(inArray(apiKeys.scopedFolderId, expiredFolderIdsSubquery)),
     db.delete(folders).where(and(isNotNull(folders.deletedAt), lt(folders.deletedAt, folderCutoff))),
