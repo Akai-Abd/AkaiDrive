@@ -12,7 +12,10 @@ const mockState = vi.hoisted(() => ({
   lastQuery: {
     limitArg: undefined as number | undefined,
     whereCalled: false,
+    whereSql: '',
+    whereParams: [] as unknown[],
     orderByArgs: [] as unknown[],
+    orderBySql: '',
   },
 }));
 
@@ -29,6 +32,8 @@ vi.mock('../lib/activity.js', () => ({
     mockState.recordActivity(input, db),
 }));
 
+import { sql, type SQL } from 'drizzle-orm';
+import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import type { Database } from '../db/index.js';
 import { storageAccounts, users } from '../db/schema.js';
 import {
@@ -38,28 +43,70 @@ import {
   shouldSendAccountAlert,
 } from '../services/quota-monitor.js';
 
+const sqliteDialect = new SQLiteSyncDialect();
+
 function createMockDb(): Database {
   const db = {
     select: vi.fn((_projection?: unknown) => ({
       from: vi.fn((table: unknown) => {
         if (table === storageAccounts) {
           return {
-            where: vi.fn(() => {
+            where: vi.fn((whereClause?: SQL) => {
               mockState.lastQuery.whereCalled = true;
+              const compiledWhere = whereClause ? sqliteDialect.sqlToQuery(whereClause) : null;
+              const cutoffMs =
+                compiledWhere?.params.find((p): p is number => typeof p === 'number' && p > 1_000_000_000_000) ??
+                null;
+              mockState.lastQuery.whereSql = compiledWhere?.sql ?? '';
+              mockState.lastQuery.whereParams = compiledWhere?.params ?? [];
               return {
                 orderBy: vi.fn((...args: unknown[]) => {
                   mockState.lastQuery.orderByArgs = args;
+                  const orderSql = args
+                    .map((arg) => sqliteDialect.sqlToQuery(sql`${arg}`).sql)
+                    .join(', ');
+                  (mockState.lastQuery as Record<string, unknown>).orderBySql = orderSql;
                   return {
                     limit: vi.fn(async (n: number) => {
                       mockState.lastQuery.limitArg = n;
                       return mockState.accounts
-                        .filter(
-                          (a) =>
-                            a.isEnabled === true &&
-                            a.status !== 'disconnected' &&
-                            a.status !== 'disabled' &&
-                            a.status !== 'syncing',
-                        )
+                        .filter((a) => {
+                          if (a.isEnabled !== true) return false;
+                          if (
+                            a.status === 'disconnected' ||
+                            a.status === 'disabled' ||
+                            a.status === 'syncing' ||
+                            a.status === 'auth_expired'
+                          ) {
+                            return false;
+                          }
+                          const quotaUpdatedAt = a.quotaUpdatedAt as Date | null;
+                          if (
+                            cutoffMs !== null &&
+                            quotaUpdatedAt !== null &&
+                            quotaUpdatedAt.getTime() >= cutoffMs
+                          ) {
+                            return false;
+                          }
+                          if (a.status === 'error' && cutoffMs !== null) {
+                            const updatedAt = a.updatedAt as Date;
+                            if (updatedAt.getTime() >= cutoffMs) return false;
+                          }
+                          return true;
+                        })
+                        .sort((a, b) => {
+                          const aStatusRank = a.status === 'connected' ? 0 : 1;
+                          const bStatusRank = b.status === 'connected' ? 0 : 1;
+                          if (aStatusRank !== bStatusRank) return aStatusRank - bStatusRank;
+
+                          const aNullRank = a.quotaUpdatedAt === null ? 0 : 1;
+                          const bNullRank = b.quotaUpdatedAt === null ? 0 : 1;
+                          if (aNullRank !== bNullRank) return aNullRank - bNullRank;
+
+                          const aTime = (a.quotaUpdatedAt as Date | null)?.getTime() ?? 0;
+                          const bTime = (b.quotaUpdatedAt as Date | null)?.getTime() ?? 0;
+                          return aTime - bTime;
+                        })
                         .slice(0, n);
                     }),
                   };
@@ -71,9 +118,14 @@ function createMockDb(): Database {
 
         if (table === users) {
           return {
-            where: vi.fn(() => ({
+            where: vi.fn((whereClause?: SQL) => ({
               limit: vi.fn(async () => {
-                // Return all known users or matched via userId lookup in test helper
+                const compiled = whereClause ? sqliteDialect.sqlToQuery(whereClause) : null;
+                const userId = compiled?.params[0];
+                if (typeof userId === 'string') {
+                  const user = mockState.usersById.get(userId);
+                  return user ? [user] : [];
+                }
                 return Array.from(mockState.usersById.values());
               }),
             })),
@@ -133,7 +185,14 @@ describe('quota-monitor', () => {
       ['user-1', { id: 'user-1', email: 'owner@example.com', name: 'Owner' }],
     ]);
     mockState.accountUpdates = [];
-    mockState.lastQuery = { limitArg: undefined, whereCalled: false, orderByArgs: [] };
+    mockState.lastQuery = {
+      limitArg: undefined,
+      whereCalled: false,
+      whereSql: '',
+      whereParams: [],
+      orderByArgs: [],
+      orderBySql: '',
+    };
     mockState.sendMail.mockResolvedValue(true);
   });
 
@@ -299,7 +358,7 @@ describe('quota-monitor', () => {
 
       expect(result).toEqual({ refreshed: 1, failed: 1, alerted: 1 });
       expect(mockState.lastQuery.limitArg).toBe(5);
-      expect(mockState.lastQuery.orderByArgs.length).toBe(2);
+      expect(mockState.lastQuery.orderByArgs.length).toBe(3);
       expect(mockState.adapterFactory).toHaveBeenCalledTimes(2);
       expect(mockState.sendMail).toHaveBeenCalledTimes(1);
       expect(mockState.sendMail).toHaveBeenCalledWith(
@@ -523,6 +582,93 @@ describe('quota-monitor', () => {
       expect(unsentRes).toEqual({ refreshed: 1, failed: 0, alerted: 0 });
       expect(mockState.sendMail).toHaveBeenCalledTimes(1);
       expect(mockState.accountUpdates.some((u) => 'lastAlertedAt' in u.set)).toBe(false);
+    });
+
+    it('should exclude auth_expired accounts, back off recent errors, and order connected before stale error accounts', async () => {
+      const now = new Date('2026-12-27T12:00:00Z');
+      const staleTime = new Date(now.getTime() - DEFAULT_QUOTA_REFRESH_STALE_MS - 60_000);
+      const recentErrorTime = new Date(now.getTime() - 15 * 60_000);
+
+      const authExpired1 = makeAccount({
+        id: 'acc-auth-1',
+        status: 'auth_expired',
+        quotaUpdatedAt: null,
+        updatedAt: staleTime,
+      });
+      const authExpired2 = makeAccount({
+        id: 'acc-auth-2',
+        status: 'auth_expired',
+        quotaUpdatedAt: null,
+        updatedAt: staleTime,
+      });
+      const recentError = makeAccount({
+        id: 'acc-err-recent',
+        status: 'error',
+        quotaUpdatedAt: null,
+        updatedAt: recentErrorTime,
+      });
+      const staleError1 = makeAccount({
+        id: 'acc-err-stale-1',
+        status: 'error',
+        quotaUpdatedAt: null,
+        updatedAt: staleTime,
+      });
+      const staleError2 = makeAccount({
+        id: 'acc-err-stale-2',
+        status: 'error',
+        quotaUpdatedAt: staleTime,
+        updatedAt: staleTime,
+      });
+      const healthyStale1 = makeAccount({
+        id: 'acc-conn-1',
+        status: 'connected',
+        quotaUpdatedAt: staleTime,
+        updatedAt: staleTime,
+      });
+      const healthyStale2 = makeAccount({
+        id: 'acc-conn-2',
+        status: 'connected',
+        quotaUpdatedAt: null,
+        updatedAt: staleTime,
+      });
+
+      mockState.accounts = [
+        authExpired1,
+        authExpired2,
+        recentError,
+        staleError1,
+        staleError2,
+        healthyStale1,
+        healthyStale2,
+      ];
+
+      const calledIds: string[] = [];
+      mockState.adapterFactory.mockImplementation(async (account: { id: string }) => {
+        calledIds.push(account.id);
+        return {
+          getQuota: vi.fn(async () => ({
+            isKnown: true,
+            totalBytes: 1000,
+            usedBytes: 200,
+            availableBytes: 800,
+            source: 'provider',
+          })),
+        };
+      });
+
+      const db = createMockDb();
+      const result = await refreshStaleAccountQuotas({ limit: 3, now }, db);
+
+      expect(result).toEqual({ refreshed: 3, failed: 0, alerted: 0 });
+      expect(calledIds).toEqual(['acc-conn-2', 'acc-conn-1', 'acc-err-stale-1']);
+      expect(calledIds).not.toContain('acc-auth-1');
+      expect(calledIds).not.toContain('acc-auth-2');
+      expect(calledIds).not.toContain('acc-err-recent');
+
+      expect(mockState.lastQuery.whereSql).toContain('not in (?, ?, ?, ?)');
+      expect(mockState.lastQuery.whereParams).toContain('auth_expired');
+      expect(mockState.lastQuery.whereSql).toContain('"updated_at" < ?');
+      expect(mockState.lastQuery.orderBySql).toContain("CASE WHEN \"storage_accounts\".\"status\" = 'connected' THEN 0 ELSE 1 END");
     });
   });
 });

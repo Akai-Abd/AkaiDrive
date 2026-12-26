@@ -1,5 +1,5 @@
 import type { ProviderStatus } from '@akaidrive/shared';
-import { and, asc, eq, isNull, lt, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { getDb, type Database } from '../db/index.js';
 import { storageAccounts, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
@@ -197,11 +197,16 @@ export async function refreshStaleAccountQuotas(
     .where(
       and(
         eq(storageAccounts.isEnabled, true),
-        notInArray(storageAccounts.status, ['disconnected', 'disabled', 'syncing']),
+        notInArray(storageAccounts.status, ['disconnected', 'disabled', 'syncing', 'auth_expired']),
         or(isNull(storageAccounts.quotaUpdatedAt), lt(storageAccounts.quotaUpdatedAt, cutoff)),
+        or(ne(storageAccounts.status, 'error'), lt(storageAccounts.updatedAt, cutoff)),
       ),
     )
-    .orderBy(sql`${storageAccounts.quotaUpdatedAt} IS NOT NULL`, asc(storageAccounts.quotaUpdatedAt))
+    .orderBy(
+      sql`CASE WHEN ${storageAccounts.status} = 'connected' THEN 0 ELSE 1 END`,
+      sql`${storageAccounts.quotaUpdatedAt} IS NOT NULL`,
+      asc(storageAccounts.quotaUpdatedAt),
+    )
     .limit(limit);
 
   let refreshed = 0;
@@ -213,7 +218,9 @@ export async function refreshStaleAccountQuotas(
       !account.isEnabled ||
       account.status === 'disconnected' ||
       account.status === 'disabled' ||
-      account.status === 'syncing'
+      account.status === 'syncing' ||
+      account.status === 'auth_expired' ||
+      (account.status === 'error' && account.updatedAt >= cutoff)
     ) {
       continue;
     }
