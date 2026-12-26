@@ -16,7 +16,7 @@ import {
 import { z } from 'zod';
 import { isInlinePreviewable } from '@akaidrive/shared';
 import { getDb, type Database } from '../db/index.js';
-import { files, folders, storageAccounts } from '../db/schema.js';
+import { apiKeys, files, folders, storageAccounts } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
 import { isValidUuid, escapeIlike, getFileExtension } from '../lib/validation.js';
 import { requireSession } from '../middleware/auth.js';
@@ -321,6 +321,14 @@ export function registerFileRoutes(app: AppHono): void {
         .update(folders)
         .set({ deletedAt: now, updatedAt: now })
         .where(and(eq(folders.userId, userId), inArray(folders.id, folderIds))),
+      // Clear scoped_folder_id (0002 omitted ON DELETE SET NULL) and revoke pinned keys so deletion never escalates scope.
+      db
+        .update(apiKeys)
+        .set({
+          scopedFolderId: null,
+          revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now})`,
+        })
+        .where(inArray(apiKeys.scopedFolderId, folderIds)),
       // Detach collaborators' files to their root so deleting the folder never trashes or hides another user's Drive file.
       db
         .update(files)

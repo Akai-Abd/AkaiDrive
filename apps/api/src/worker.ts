@@ -1,8 +1,8 @@
-import { and, eq, isNotNull, lt } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, lt, sql } from 'drizzle-orm';
 import { buildApp } from './app.js';
 import { runWithEnv } from './config/env.js';
 import { getDb, runWithDb } from './db/index.js';
-import { files, folders, passwordResetTokens, sessions, storageAccounts } from './db/schema.js';
+import { apiKeys, files, folders, passwordResetTokens, sessions, storageAccounts } from './db/schema.js';
 import { createProviderAdapter } from './providers/factory.js';
 import { getRecycleRetentionDays } from './services/settings.js';
 import { refreshStaleAccountQuotas } from './services/quota-monitor.js';
@@ -48,7 +48,19 @@ async function purgeExpiredRecycleBin(): Promise<void> {
 
   const retentionDays = await getRecycleRetentionDays(db);
   const folderCutoff = new Date(now.getTime() - retentionDays * 86_400_000);
+  const expiredFolderIdsSubquery = db
+    .select({ id: folders.id })
+    .from(folders)
+    .where(and(isNotNull(folders.deletedAt), lt(folders.deletedAt, folderCutoff)));
   await db.batch([
+    // Clear scoped_folder_id before hard-deleting folders (0002 omitted ON DELETE SET NULL) and revoke any unrevoked pinned key.
+    db
+      .update(apiKeys)
+      .set({
+        scopedFolderId: null,
+        revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now})`,
+      })
+      .where(inArray(apiKeys.scopedFolderId, expiredFolderIdsSubquery)),
     db.delete(folders).where(and(isNotNull(folders.deletedAt), lt(folders.deletedAt, folderCutoff))),
     db.delete(sessions).where(lt(sessions.expiresAt, now)),
     db.delete(passwordResetTokens).where(lt(passwordResetTokens.expiresAt, now)),

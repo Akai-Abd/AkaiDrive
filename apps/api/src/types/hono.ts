@@ -1,3 +1,4 @@
+import type { ApiKeyScope } from '@akaidrive/shared';
 import type { Context, Hono } from 'hono';
 import type { AuthUser } from '../middleware/auth.js';
 
@@ -23,6 +24,8 @@ export interface WorkerBindings {
 export interface HonoVariables {
   authUser?: AuthUser;
   authSource?: 'session' | 'api_key';
+  apiKeyScopes?: ApiKeyScope[];
+  apiKeyFolderId?: string | null;
 }
 
 export type HonoAppEnv = {

@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { getEnv } from './config/env.js';
 import { registerAdminAndKeyRoutes } from './routes/admin.js';
+import { registerApiV1Routes } from './routes/api-v1.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerDashboardRoutes } from './routes/dashboard.js';
 import { registerFileRoutes } from './routes/files.js';
@@ -32,6 +33,7 @@ export function buildApp() {
   registerAuthRoutes(app);
   registerStorageRoutes(app);
   registerUploadRoutes(app);
+  registerApiV1Routes(app);
   registerFileRoutes(app);
   registerDashboardRoutes(app);
   registerSharesRoutes(app);
