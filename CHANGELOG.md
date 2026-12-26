@@ -18,11 +18,15 @@ Release headings reflect the product release versions tracked in `AkaiDrive.md` 
 - **Conditional Routing Rules & Background Drive Sync** (`apps/api/src/services/routing-rules.ts`, `apps/api/src/routes/routing-rules.ts`, `apps/api/src/services/sync.ts`): added `routing_rules` table, `/api/routing-rules/*` (folder/MIME/extension/size overrides), and Cron-rotated `runScheduledSyncs` (`1h` staleness, `1` account/run).
 - **Signed Outbound Webhooks** (`apps/api/src/services/webhooks.ts`, `apps/api/src/routes/webhooks.ts`): added `webhooks` and `webhook_deliveries` tables, `/api/webhooks/*` CRUD/test/deliveries endpoints, `HMAC-SHA256` `X-AkaiDrive-Signature` signing, and delivery pruning (`50`/webhook) for `file.uploaded`, `upload.failed`, `sync.conflict`, `storage.auth_expired`, `storage.low_quota`, and `request.uploaded`.
 - **Schema Migration `0002_parallel_the_captain.sql`**: added `migration_jobs`, `routing_rules`, `webhooks`, and `webhook_deliveries` (`18` D1 tables total), plus columns on `api_keys`, `shares`, `storage_accounts`, and `files_user_checksum_size_idx`.
-- Expanded Vitest suite to `18` test files / `161` tests (including real SQLite recursive CTE verification in `sharing-and-fixes.test.ts` and independent webhook alert tests in `quota-monitor.test.ts`). Note: Feature #8 (S3-compatible adapter) remains intentionally unimplemented (`ProviderType = 'google_drive'`).
+- Expanded Vitest suite to `18` test files / `164` tests (including real SQLite recursive CTE verification in `sharing-and-fixes.test.ts`, independent webhook alert tests in `quota-monitor.test.ts`, and Cron `waitUntil` + D1 `IN` chunking regression tests in `api-v1.test.ts`). Note: Feature #8 (S3-compatible adapter) remains intentionally unimplemented (`ProviderType = 'google_drive'`).
 
 ### Changed
 - Replaced the in-memory folder scan in `getUserAccessForFolder` (`apps/api/src/services/sharing.ts`) with a cycle-safe, depth-32-capped SQLite `WITH RECURSIVE` CTE preserving exact permission inheritance precedence (`owner` > closest non-null grant, `editor` > `viewer`, active owner folders only).
 - Dispatched `storage.auth_expired` and `storage.low_quota` webhooks in `quota-monitor.ts` independently of `sendMail` succeeding, returning `false`, throwing, or missing owner email; `dispatchWebhookEvent` now returns the count of matching webhooks attempted so `lastAlertedAt` is stamped when either email or a webhook ran.
+
+### Fixed
+- Passed `(promise) => ctx.waitUntil(promise)` into `runWithEnv` in `apps/api/src/worker.ts` `scheduled()` so Cron background work (`sync.conflict` webhooks and other `scheduleBackground` tasks) is retained until completion.
+- Chunked `inArray` queries via `chunkIds` (`50` IDs/batch) in `DELETE /api/folders/:id`, `POST /api/files/bulk`, and `fetchAccountMap` (`apps/api/src/routes/files.ts`) to stay below D1's 100-bind-parameter limit.
 
 ### Security
 - Enforced SSRF validation on outbound webhooks (HTTPS only, no credentials, `redirect: 'manual'`, blocks loopback/private/link-local/metadata IPv4/IPv6 and obfuscated numeric hosts) and encrypted webhook signing secrets at rest with `AES-256-GCM`.

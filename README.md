@@ -93,7 +93,7 @@ sequenceDiagram
 - **Backend & Edge Runtime (`apps/api`)**: Hono 4, Zod validation, WebCrypto (`PBKDF2`, `AES-256-GCM`, `HMAC-SHA256`, `SHA-256`), Cloudflare Workers + Workers Static Assets + Cron Triggers (`*/15 * * * *`).
 - **Database (`apps/api/drizzle`)**: Cloudflare D1 (SQLite) managed with Drizzle ORM (`0.38`) & Drizzle Kit migrations (`18` tables: `users`, `sessions`, `password_reset_tokens`, `settings`, `storage_accounts`, `routing_state`, `folders`, `files`, `uploads`, `api_keys`, `shares`, `permissions`, `activities`, `sync_jobs`, `migration_jobs`, `routing_rules`, `webhooks`, `webhook_deliveries`).
 - **Shared Contract (`packages/shared`)**: Shared TypeScript domain types (`ApiKeyScope`, `ShareMode`, `MigrationJobStatus`, `WebhookEventType`, etc.), preview MIME resolvers, and helpers.
-- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`18` test suites / `161` unit & integration tests).
+- **CLI & Testing**: Cloudflare `cf` CLI, Vitest 2 (`18` test suites / `164` unit & integration tests).
 
 ---
 
@@ -179,7 +179,7 @@ npm run dev
 
 ```bash
 npm run typecheck   # TypeScript checks across @akaidrive/shared, @akaidrive/api, @akaidrive/web
-npm test            # Vitest suite (18 files, 161 tests)
+npm test            # Vitest suite (18 files, 164 tests)
 npm run build       # @akaidrive/shared + Worker bundle + route-split SPA assets
 ```
 

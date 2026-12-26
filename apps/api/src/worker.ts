@@ -103,30 +103,33 @@ export default {
     );
   },
 
-  async scheduled(_controller: ScheduledController, env: WorkerBindings, _ctx: ExecutionContext): Promise<void> {
-    await runWithEnv(toRawEnvRecord(env), () =>
-      runWithDb(env.DB, async () => {
-        await reconcileStaleUploads();
-        await cleanupExpiredUploads();
-        await recoverStaleSyncs();
-        try {
-          await refreshStaleAccountQuotas();
-        } catch (err) {
-          console.error(
-            'Cron quota refresh failed:',
-            err instanceof Error ? err.message : String(err),
-          );
-        }
-        try {
-          await runScheduledSyncs();
-        } catch (err) {
-          console.error(
-            'Cron background sync failed:',
-            err instanceof Error ? err.message : String(err),
-          );
-        }
-        await purgeExpiredRecycleBin();
-      }),
+  async scheduled(_controller: ScheduledController, env: WorkerBindings, ctx: ExecutionContext): Promise<void> {
+    await runWithEnv(
+      toRawEnvRecord(env),
+      () =>
+        runWithDb(env.DB, async () => {
+          await reconcileStaleUploads();
+          await cleanupExpiredUploads();
+          await recoverStaleSyncs();
+          try {
+            await refreshStaleAccountQuotas();
+          } catch (err) {
+            console.error(
+              'Cron quota refresh failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          try {
+            await runScheduledSyncs();
+          } catch (err) {
+            console.error(
+              'Cron background sync failed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          await purgeExpiredRecycleBin();
+        }),
+      (promise) => ctx.waitUntil(promise),
     );
   },
 };

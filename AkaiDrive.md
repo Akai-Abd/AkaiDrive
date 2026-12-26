@@ -1781,7 +1781,7 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 | Streaming Uploads  | Shared `16 MiB` sequential chunk uploader (`chunk-uploader.ts`) |
 | Archive Downloads  | Zero-buffer ZIP STORE stream (`200` files / `2 GiB` cap) |
 | Rate Limiting      | Cloudflare Cache API per-IP sliding/fixed windows        |
-| Testing            | Vitest 2 (18 test suites / 161 unit & integration tests) |
+| Testing            | Vitest 2 (18 test suites / 164 unit & integration tests) |
 | Legal & Branding   | Public `/privacy`, `/terms`, `/logo.png`, Verified GCP Brand |
 
 ---

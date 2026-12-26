@@ -48,9 +48,14 @@ function likeLower(column: AnyColumn, pattern: string): SQL {
 
 async function fetchAccountMap(accountIds: string[], db: Database) {
   const uniqueIds = Array.from(new Set(accountIds));
-  if (uniqueIds.length === 0) return new Map<string, typeof storageAccounts.$inferSelect>();
-  const rows = await db.select().from(storageAccounts).where(inArray(storageAccounts.id, uniqueIds));
-  return new Map(rows.map((a) => [a.id, a]));
+  const map = new Map<string, typeof storageAccounts.$inferSelect>();
+  for (const idBatch of chunkIds(uniqueIds)) {
+    const rows = await db.select().from(storageAccounts).where(inArray(storageAccounts.id, idBatch));
+    for (const row of rows) {
+      map.set(row.id, row);
+    }
+  }
+  return map;
 }
 
 async function setFilesTrashedOnProvider(
@@ -515,36 +520,43 @@ export function registerFileRoutes(app: AppHono): void {
     }
 
     const folderIds = await getDescendantFolderIds(userId, id);
-    const activeInFolders = await db
-      .select()
-      .from(files)
-      .where(and(inArray(files.folderId, folderIds), eq(files.userId, userId), eq(files.status, 'active')));
+    const activeInFolders: Array<typeof files.$inferSelect> = [];
+    for (const folderBatch of chunkIds(folderIds)) {
+      const batchRows = await db
+        .select()
+        .from(files)
+        .where(and(inArray(files.folderId, folderBatch), eq(files.userId, userId), eq(files.status, 'active')));
+      activeInFolders.push(...batchRows);
+    }
     await setFilesTrashedOnProvider(activeInFolders, true, db);
 
     const retentionDays = await getRecycleRetentionDays(db);
     const now = new Date();
     const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
 
-    const batchUpdates = [
-      db
-        .update(folders)
-        .set({ deletedAt: now, updatedAt: now })
-        .where(and(eq(folders.userId, userId), inArray(folders.id, folderIds))),
-      // Clear scoped_folder_id (0002 omitted ON DELETE SET NULL) and revoke pinned keys so deletion never escalates scope.
-      db
-        .update(apiKeys)
-        .set({
-          scopedFolderId: null,
-          revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now.getTime()})`,
-        })
-        .where(inArray(apiKeys.scopedFolderId, folderIds)),
-      // Detach collaborators' files to their root so deleting the folder never trashes or hides another user's Drive file.
-      db
-        .update(files)
-        .set({ folderId: null, updatedAt: now })
-        .where(and(inArray(files.folderId, folderIds), ne(files.userId, userId))),
-    ];
-    if (activeInFolders.length > 0) {
+    const batchUpdates: Array<Parameters<typeof db.batch>[0][number]> = [];
+    for (const folderBatch of chunkIds(folderIds)) {
+      batchUpdates.push(
+        // Clear scoped_folder_id (0002 omitted ON DELETE SET NULL) and revoke pinned keys so deletion never escalates scope.
+        db
+          .update(apiKeys)
+          .set({
+            scopedFolderId: null,
+            revokedAt: sql`coalesce(${apiKeys.revokedAt}, ${now.getTime()})`,
+          })
+          .where(inArray(apiKeys.scopedFolderId, folderBatch)),
+        db
+          .update(folders)
+          .set({ deletedAt: now, updatedAt: now })
+          .where(and(eq(folders.userId, userId), inArray(folders.id, folderBatch))),
+        // Detach collaborators' files to their root so deleting the folder never trashes or hides another user's Drive file.
+        db
+          .update(files)
+          .set({ folderId: null, updatedAt: now })
+          .where(and(inArray(files.folderId, folderBatch), ne(files.userId, userId))),
+      );
+    }
+    for (const fileBatch of chunkIds(activeInFolders.map((f) => f.id))) {
       batchUpdates.push(
         db
           .update(files)
@@ -555,10 +567,12 @@ export function registerFileRoutes(app: AppHono): void {
             originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
             updatedAt: now,
           })
-          .where(inArray(files.id, activeInFolders.map((f) => f.id))),
+          .where(inArray(files.id, fileBatch)),
       );
     }
-    await db.batch(batchUpdates as [typeof batchUpdates[0], ...typeof batchUpdates]);
+    if (batchUpdates.length > 0) {
+      await db.batch(batchUpdates as [typeof batchUpdates[0], ...typeof batchUpdates]);
+    }
 
     return c.json({ success: true, data: { deletedFolderIds: folderIds } });
   });
@@ -963,10 +977,14 @@ export function registerFileRoutes(app: AppHono): void {
 
     const db = getDb();
     const userId = c.get('authUser')!.id;
-    const owned = await db
-      .select()
-      .from(files)
-      .where(and(eq(files.userId, userId), inArray(files.id, parsed.data.fileIds)));
+    const owned: Array<typeof files.$inferSelect> = [];
+    for (const idBatch of chunkIds(parsed.data.fileIds)) {
+      const batchRows = await db
+        .select()
+        .from(files)
+        .where(and(eq(files.userId, userId), inArray(files.id, idBatch)));
+      owned.push(...batchRows);
+    }
 
     if (owned.length === 0) {
       return c.json({ success: true, data: { affected: 0 } });
@@ -992,10 +1010,15 @@ export function registerFileRoutes(app: AppHono): void {
           return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Destination folder not found' } }, 404);
         }
       }
-      await db
-        .update(files)
-        .set({ folderId: parsed.data.folderId ?? null, updatedAt: now })
-        .where(inArray(files.id, ownedIds));
+      const moveStmts = chunkIds(ownedIds).map((idBatch) =>
+        db
+          .update(files)
+          .set({ folderId: parsed.data.folderId ?? null, updatedAt: now })
+          .where(inArray(files.id, idBatch)),
+      );
+      if (moveStmts.length > 0) {
+        await db.batch(moveStmts as [typeof moveStmts[0], ...typeof moveStmts]);
+      }
       return c.json({ success: true, data: { affected: ownedIds.length } });
     }
 
@@ -1003,16 +1026,21 @@ export function registerFileRoutes(app: AppHono): void {
       await setFilesTrashedOnProvider(owned, true, db);
       const retentionDays = await getRecycleRetentionDays(db);
       const purgeAfterAt = new Date(now.getTime() + retentionDays * 86_400_000);
-      await db
-        .update(files)
-        .set({
-          status: 'trashed',
-          deletedAt: now,
-          purgeAfterAt,
-          originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
-          updatedAt: now,
-        })
-        .where(inArray(files.id, ownedIds));
+      const trashStmts = chunkIds(ownedIds).map((idBatch) =>
+        db
+          .update(files)
+          .set({
+            status: 'trashed',
+            deletedAt: now,
+            purgeAfterAt,
+            originalFolderId: sql`coalesce(${files.originalFolderId}, ${files.folderId})`,
+            updatedAt: now,
+          })
+          .where(inArray(files.id, idBatch)),
+      );
+      if (trashStmts.length > 0) {
+        await db.batch(trashStmts as [typeof trashStmts[0], ...typeof trashStmts]);
+      }
       return c.json({ success: true, data: { affected: ownedIds.length } });
     }
 
@@ -1057,7 +1085,12 @@ export function registerFileRoutes(app: AppHono): void {
     }
     if (deletedFiles.length > 0) {
       const deletedIds = deletedFiles.map((f) => f.id);
-      await db.delete(files).where(inArray(files.id, deletedIds));
+      const deleteStmts = chunkIds(deletedIds).map((idBatch) =>
+        db.delete(files).where(inArray(files.id, idBatch)),
+      );
+      if (deleteStmts.length > 0) {
+        await db.batch(deleteStmts as [typeof deleteStmts[0], ...typeof deleteStmts]);
+      }
       await refundAccountQuotas(db, refundCandidates);
       await recordActivity({
         userId,

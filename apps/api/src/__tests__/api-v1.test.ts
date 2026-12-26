@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { sql, type SQL } from 'drizzle-orm';
 import type { ApiKeyScope } from '@akaidrive/shared';
-import { resetEnvCacheForTest } from '../config/env.js';
+import { resetEnvCacheForTest, scheduleBackground } from '../config/env.js';
 import {
   apiKeys as apiKeysTable,
   files as filesTable,
@@ -119,6 +119,8 @@ const mockState = vi.hoisted(() => ({
   accounts: [] as MockAccountRow[],
   passwordResetTokens: [] as Array<Record<string, unknown>>,
   dbOps: [] as Array<{ op: 'update' | 'delete'; table: string }>,
+  compiledWheres: [] as Array<{ sql: string; params: unknown[] }>,
+  onRunScheduledSyncs: null as null | (() => Promise<void>),
   initiateUploadCalls: [] as Array<Record<string, unknown>>,
   processUploadStreamCalls: [] as Array<{ uploadId: string; userId: string }>,
   processUploadChunkCalls: [] as Array<Record<string, unknown>>,
@@ -133,6 +135,7 @@ const dialect = new SQLiteSyncDialect();
 function compileQuery(arg: unknown): { sql: string; params: unknown[] } {
   if (!arg) return { sql: '', params: [] };
   const compiled = dialect.sqlToQuery(arg as SQL);
+  mockState.compiledWheres.push({ sql: compiled.sql, params: compiled.params });
   return { sql: compiled.sql, params: compiled.params };
 }
 
@@ -595,6 +598,9 @@ vi.mock('../services/uploads.js', async () => {
   const actual = await vi.importActual<typeof import('../services/uploads.js')>('../services/uploads.js');
   return {
     ...actual,
+    reconcileStaleUploads: vi.fn(async () => undefined),
+    cleanupExpiredUploads: vi.fn(async () => undefined),
+    refundAccountQuotas: vi.fn(async () => undefined),
     initiateUpload: vi.fn(async (input: Record<string, unknown>) => {
       mockState.initiateUploadCalls.push(input);
       const id = crypto.randomUUID();
@@ -720,11 +726,36 @@ vi.mock('../providers/factory.js', () => ({
         await mockState.adapterSetTrashedImpl(providerFileId, trashed);
       }
     },
+    delete: async () => undefined,
   })),
 }));
 
+vi.mock('../services/sync.js', async () => {
+  const actual = await vi.importActual<typeof import('../services/sync.js')>('../services/sync.js');
+  return {
+    ...actual,
+    recoverStaleSyncs: vi.fn(async () => undefined),
+    runScheduledSyncs: vi.fn(async () => {
+      if (mockState.onRunScheduledSyncs) {
+        await mockState.onRunScheduledSyncs();
+      }
+    }),
+  };
+});
+
+vi.mock('../services/quota-monitor.js', async () => {
+  const actual = await vi.importActual<typeof import('../services/quota-monitor.js')>(
+    '../services/quota-monitor.js',
+  );
+  return {
+    ...actual,
+    refreshStaleAccountQuotas: vi.fn(async () => undefined),
+  };
+});
+
 import { buildApp } from '../app.js';
-import { purgeExpiredRecycleBin } from '../worker.js';
+import type { WorkerBindings } from '../types/hono.js';
+import worker, { purgeExpiredRecycleBin } from '../worker.js';
 
 const OWNER_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER_ID = '22222222-2222-4222-8222-222222222222';
@@ -835,6 +866,8 @@ describe('Developer API v1', () => {
     mockState.recordedActivities = [];
     mockState.passwordResetTokens = [];
     mockState.dbOps = [];
+    mockState.compiledWheres = [];
+    mockState.onRunScheduledSyncs = null;
   });
 
   afterEach(() => {
@@ -1404,5 +1437,240 @@ describe('Developer API v1', () => {
     );
     expect(apiKeyUpdateIdx).toBeGreaterThanOrEqual(0);
     expect(folderDeleteIdx).toBeGreaterThan(apiKeyUpdateIdx);
+  });
+
+  it('should register scheduleBackground promises with ctx.waitUntil in worker.scheduled', async () => {
+    const waitUntilPromises: Array<Promise<unknown>> = [];
+    const ctx = {
+      waitUntil: vi.fn((promise: Promise<unknown>) => {
+        waitUntilPromises.push(promise);
+      }),
+      passThroughOnException: vi.fn(),
+    } as unknown as ExecutionContext;
+
+    let backgroundCompleted = false;
+    mockState.onRunScheduledSyncs = async () => {
+      scheduleBackground(
+        Promise.resolve().then(() => {
+          backgroundCompleted = true;
+        }),
+      );
+    };
+
+    const env = {
+      NODE_ENV: 'test',
+      APP_URL: 'https://cloudex.eu.cc',
+      API_URL: 'https://cloudex.eu.cc',
+      SESSION_SECRET: 's'.repeat(40),
+      ENCRYPTION_KEY: 'a'.repeat(64),
+      DB: {} as D1Database,
+    } as unknown as WorkerBindings;
+
+    await worker.scheduled({} as ScheduledController, env, ctx);
+
+    expect(ctx.waitUntil).toHaveBeenCalledTimes(1);
+    await Promise.all(waitUntilPromises);
+    expect(backgroundCompleted).toBe(true);
+  });
+
+  it('should chunk D1 IN queries and clear scopedFolderId with numeric revokedAt on DELETE /api/folders/:id with 120 subfolders and 120 files', async () => {
+    const now = new Date();
+    const rootFolderId = crypto.randomUUID();
+    mockState.folders.push({
+      id: rootFolderId,
+      userId: OWNER_ID,
+      parentId: null,
+      name: 'Large Root',
+      color: null,
+      icon: null,
+      deletedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const subfolderIds: string[] = [];
+    for (let i = 0; i < 120; i += 1) {
+      const subId = crypto.randomUUID();
+      subfolderIds.push(subId);
+      mockState.folders.push({
+        id: subId,
+        userId: OWNER_ID,
+        parentId: rootFolderId,
+        name: `Sub-${i}`,
+        color: null,
+        icon: null,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      mockState.files.push({
+        id: crypto.randomUUID(),
+        userId: OWNER_ID,
+        folderId: subId,
+        storageAccountId: ACCOUNT_ID,
+        providerFileId: `drive-sub-${i}`,
+        name: `file-${i}.txt`,
+        mimeType: 'text/plain',
+        extension: 'txt',
+        sizeBytes: 100,
+        checksum: null,
+        status: 'active',
+        originalFolderId: null,
+        deletedAt: null,
+        purgeAfterAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const collaboratorFileId = crypto.randomUUID();
+    mockState.files.push({
+      id: collaboratorFileId,
+      userId: OTHER_USER_ID,
+      folderId: subfolderIds[119],
+      storageAccountId: ACCOUNT_ID,
+      providerFileId: 'drive-collab-file',
+      name: 'collab.txt',
+      mimeType: 'text/plain',
+      extension: 'txt',
+      sizeBytes: 50,
+      checksum: null,
+      status: 'active',
+      originalFolderId: null,
+      deletedAt: null,
+      purgeAfterAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const pinnedKey = await seedApiKey({
+      rawKey: 'akd_live_largefolderpin000001',
+      scopesJson: ['files:read'],
+      scopedFolderId: subfolderIds[119],
+    });
+
+    mockState.compiledWheres = [];
+    const app = buildApp();
+    const res = await app.fetch(
+      new Request(`https://cloudex.eu.cc/api/folders/${rootFolderId}`, {
+        method: 'DELETE',
+        headers: {
+          cookie: `akd_session=${SESSION_TOKEN}`,
+          origin: 'https://cloudex.eu.cc',
+        },
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { success: boolean; data: { deletedFolderIds: string[] } };
+    expect(body.success).toBe(true);
+    expect(body.data.deletedFolderIds).toHaveLength(121);
+
+    let maxInParams = 0;
+    for (const q of mockState.compiledWheres) {
+      for (const match of q.sql.matchAll(/\bin\s*\(([^)]*)\)/gi)) {
+        const count = countPlaceholders(match[1]);
+        if (count > maxInParams) maxInParams = count;
+      }
+    }
+    expect(maxInParams).toBeGreaterThan(0);
+    expect(maxInParams).toBeLessThanOrEqual(60);
+
+    const updatedKey = mockState.apiKeys.find((k) => k.id === pinnedKey.id)!;
+    expect(updatedKey.scopedFolderId).toBeNull();
+    expect(updatedKey.revokedAt).toBeInstanceOf(Date);
+
+    const collabFile = mockState.files.find((f) => f.id === collaboratorFileId)!;
+    expect(collabFile.folderId).toBeNull();
+    expect(collabFile.status).toBe('active');
+  });
+
+  it('should chunk D1 IN queries on POST /api/files/bulk with 150 fileIds', async () => {
+    const now = new Date();
+    const fileIds: string[] = [];
+    for (let i = 0; i < 150; i += 1) {
+      const id = crypto.randomUUID();
+      fileIds.push(id);
+      mockState.files.push({
+        id,
+        userId: OWNER_ID,
+        folderId: SCOPED_FOLDER_ID,
+        storageAccountId: ACCOUNT_ID,
+        providerFileId: `drive-bulk-${i}`,
+        name: `bulk-${i}.txt`,
+        mimeType: 'text/plain',
+        extension: 'txt',
+        sizeBytes: 64,
+        checksum: null,
+        status: 'active',
+        originalFolderId: null,
+        deletedAt: null,
+        purgeAfterAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const app = buildApp();
+    const assertMaxInParams = () => {
+      let maxInParams = 0;
+      for (const q of mockState.compiledWheres) {
+        for (const match of q.sql.matchAll(/\bin\s*\(([^)]*)\)/gi)) {
+          const count = countPlaceholders(match[1]);
+          if (count > maxInParams) maxInParams = count;
+        }
+      }
+      expect(maxInParams).toBeGreaterThan(0);
+      expect(maxInParams).toBeLessThanOrEqual(60);
+    };
+
+    mockState.compiledWheres = [];
+    const moveRes = await app.fetch(
+      new Request('https://cloudex.eu.cc/api/files/bulk', {
+        method: 'POST',
+        headers: {
+          cookie: `akd_session=${SESSION_TOKEN}`,
+          origin: 'https://cloudex.eu.cc',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ action: 'move', fileIds, folderId: OUTSIDE_FOLDER_ID }),
+      }),
+    );
+    expect(moveRes.status).toBe(200);
+    expect(((await moveRes.json()) as { data: { affected: number } }).data.affected).toBe(150);
+    assertMaxInParams();
+
+    mockState.compiledWheres = [];
+    const deleteRes = await app.fetch(
+      new Request('https://cloudex.eu.cc/api/files/bulk', {
+        method: 'POST',
+        headers: {
+          cookie: `akd_session=${SESSION_TOKEN}`,
+          origin: 'https://cloudex.eu.cc',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ action: 'delete', fileIds }),
+      }),
+    );
+    expect(deleteRes.status).toBe(200);
+    expect(((await deleteRes.json()) as { data: { affected: number } }).data.affected).toBe(150);
+    assertMaxInParams();
+
+    mockState.compiledWheres = [];
+    const permDeleteRes = await app.fetch(
+      new Request('https://cloudex.eu.cc/api/files/bulk', {
+        method: 'POST',
+        headers: {
+          cookie: `akd_session=${SESSION_TOKEN}`,
+          origin: 'https://cloudex.eu.cc',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ action: 'permanent_delete', fileIds }),
+      }),
+    );
+    expect(permDeleteRes.status).toBe(200);
+    expect(((await permDeleteRes.json()) as { data: { affected: number } }).data.affected).toBe(150);
+    assertMaxInParams();
+    expect(mockState.files).toHaveLength(0);
   });
 });
