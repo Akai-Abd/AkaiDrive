@@ -411,7 +411,7 @@ Users must be able to:
 - Edit account details.
 - Test connection.
 - Disconnect an account.
-- Reconnect an account.
+- Reconnect an account (available for both `auth_expired` and `disconnected` accounts, passing `login_hint` for the account email; Drive OAuth callbacks without either a newly issued or retained `refresh_token` are rejected with a reconnect error instead of saving `connected`).
 - Enable or disable a storage destination.
 - Change upload priority.
 - View storage statistics.
@@ -1491,7 +1491,7 @@ These cases must be addressed before production release.
 
 | Scenario                                    | Expected behavior                                   |
 | ------------------------------------------- | --------------------------------------------------- |
-| Google OAuth expires                        | Refresh token or request reconnection               |
+| Google OAuth expires                        | Refresh token or request reconnection; reject Drive callbacks missing both a new and existing `refresh_token` |
 | Google Drive API unavailable                | Mark account unhealthy                              |
 | No destination has enough space             | Reject upload with clear error                      |
 | Two concurrent uploads select same account  | Reserve capacity safely                             |
@@ -1781,7 +1781,7 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 | Streaming Uploads  | Shared `16 MiB` sequential chunk uploader (`chunk-uploader.ts`) |
 | Archive Downloads  | Zero-buffer ZIP STORE stream (`200` files / `2 GiB` cap) |
 | Rate Limiting      | Cloudflare Cache API per-IP sliding/fixed windows        |
-| Testing            | Vitest 2 (18 test suites / 164 unit & integration tests) |
+| Testing            | Vitest 2 (18 test suites / 168 unit & integration tests) |
 | Legal & Branding   | Public `/privacy`, `/terms`, `/logo.png`, Verified GCP Brand |
 
 ---

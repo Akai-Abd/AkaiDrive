@@ -18,6 +18,8 @@ const mockDbState = vi.hoisted(() => ({
   selectQueue: [] as Array<unknown[]>,
   shareRow: null as Record<string, unknown> | null,
   deleteCalls: 0,
+  insertCalls: 0,
+  updateCalls: 0,
   deletedUsers: [{ id: '22222222-2222-4222-8222-222222222222', email: 'victim@example.com' }] as Array<
     Record<string, unknown>
   >,
@@ -59,29 +61,35 @@ vi.mock('../db/index.js', () => {
     }),
     update: vi.fn((_table?: unknown) => ({
       set: vi.fn((vals: Record<string, unknown>) => ({
-        where: vi.fn(() => ({
-          returning: vi.fn(async () =>
-            mockDbState.updatedUsers.map((u) => ({ ...u, ...vals })),
-          ),
-          then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
-        })),
+        where: vi.fn(() => {
+          mockDbState.updateCalls += 1;
+          return {
+            returning: vi.fn(async () =>
+              mockDbState.updatedUsers.map((u) => ({ ...u, ...vals })),
+            ),
+            then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+          };
+        }),
       })),
     })),
     insert: vi.fn(() => ({
-      values: vi.fn((vals: Record<string, unknown>) => ({
-        returning: vi.fn(async () => [
-          {
-            id: '55555555-5555-4555-8555-555555555555',
-            name: vals.name ?? 'User',
-            email: vals.email ?? 'newuser@example.com',
-            role: 'user',
-            emailVerifiedAt: vals.emailVerifiedAt ?? null,
-            routingPolicy: 'most_available',
-            minFreeReserveBytes: 0,
-          },
-        ]),
-        then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
-      })),
+      values: vi.fn((vals: Record<string, unknown>) => {
+        mockDbState.insertCalls += 1;
+        return {
+          returning: vi.fn(async () => [
+            {
+              id: '55555555-5555-4555-8555-555555555555',
+              name: vals.name ?? 'User',
+              email: vals.email ?? 'newuser@example.com',
+              role: 'user',
+              emailVerifiedAt: vals.emailVerifiedAt ?? null,
+              routingPolicy: 'most_available',
+              minFreeReserveBytes: 0,
+            },
+          ]),
+          then: (resolve: (v: unknown[]) => void) => Promise.resolve([]).then(resolve),
+        };
+      }),
     })),
     delete: vi.fn(() => ({
       where: vi.fn(() => {
@@ -184,6 +192,8 @@ describe('Validation, Drive retry, and Sharing integration', () => {
     };
     mockDbState.selectQueue = [];
     mockDbState.shareRow = null;
+    mockDbState.insertCalls = 0;
+    mockDbState.updateCalls = 0;
     mockDbState.deletedUsers = [{ id: '22222222-2222-4222-8222-222222222222', email: 'victim@example.com' }];
   });
 
@@ -966,5 +976,266 @@ describe('Validation, Drive retry, and Sharing integration', () => {
     expect(await getUserAccessForFolder(grantee, 'f-d-0', db)).toBeNull();
 
     sqlite.close();
+  });
+
+  it('should forward valid login_hint on connect_drive start and ignore invalid values', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'gid';
+    process.env.GOOGLE_CLIENT_SECRET = 'gsec';
+    resetEnvCacheForTest();
+    mockDbState.sessionRow = {
+      ...mockDbState.sessionRow!,
+      role: 'user',
+      driveAccessStatus: 'approved',
+    };
+    mockDbState.selectQueue = [
+      [mockDbState.sessionRow!],
+      [],
+      [],
+      [],
+    ];
+
+    const app = buildApp();
+    const withHint = await injectReq(app, {
+      method: 'GET',
+      url: '/api/auth/google/start?mode=connect_drive&login_hint=levisdavid555%40gmail.com',
+      cookies: { akd_session: 'session-token' },
+    });
+    expect(withHint.statusCode).toBe(302);
+    expect(new URL(withHint.headers.location).searchParams.get('login_hint')).toBe(
+      'levisdavid555@gmail.com',
+    );
+
+    mockDbState.selectQueue = [
+      [mockDbState.sessionRow!],
+      [],
+      [],
+      [],
+    ];
+    const invalidHint = await injectReq(app, {
+      method: 'GET',
+      url: '/api/auth/google/start?mode=connect_drive&login_hint=not-an-email',
+      cookies: { akd_session: 'session-token' },
+    });
+    expect(invalidHint.statusCode).toBe(302);
+    expect(new URL(invalidHint.headers.location).searchParams.get('login_hint')).toBeNull();
+  });
+
+  it('should reject connect_drive callback when Google omits refresh_token for a new account', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'gid';
+    process.env.GOOGLE_CLIENT_SECRET = 'gsec';
+    resetEnvCacheForTest();
+    mockDbState.sessionRow = null;
+    mockDbState.selectQueue = [
+      [],
+      [],
+      [],
+      [{ role: 'user', driveAccessStatus: 'approved' }],
+      [], // no existing storage account
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('oauth2.googleapis.com/token')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'tok-no-refresh',
+              expires_in: 3600,
+              scope: 'openid email profile https://www.googleapis.com/auth/drive',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'gsub-drive-new',
+            email: 'levisdavid555@gmail.com',
+            name: 'Levi',
+            email_verified: true,
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const state = await encryptSecret(
+      JSON.stringify({
+        nonce: 'nonce-no-rt-new',
+        mode: 'connect_drive',
+        includeDriveScope: true,
+        userId: '11111111-1111-4111-8111-111111111111',
+        exp: Date.now() + 60_000,
+      }),
+      process.env.ENCRYPTION_KEY!,
+    );
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`,
+      cookies: { akd_oauth_state: 'nonce-no-rt-new' },
+    });
+
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toContain('http://localhost:5173/storage?error=');
+    expect(decodeURIComponent(res.headers.location)).toContain('refresh token');
+    expect(mockDbState.insertCalls).toBe(0);
+    expect(mockDbState.updateCalls).toBe(0);
+  });
+
+  it('should reject connect_drive callback when Google omits refresh_token for a disconnected account', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'gid';
+    process.env.GOOGLE_CLIENT_SECRET = 'gsec';
+    resetEnvCacheForTest();
+    mockDbState.sessionRow = null;
+    const emptyCreds = await encryptSecret('{}', process.env.ENCRYPTION_KEY!);
+    mockDbState.selectQueue = [
+      [],
+      [],
+      [],
+      [{ role: 'user', driveAccessStatus: 'approved' }],
+      [
+        {
+          id: '77777777-7777-4777-8777-777777777777',
+          status: 'disconnected',
+          credentialsEncrypted: emptyCreds,
+          rootFolderId: 'root-1',
+        },
+      ],
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('oauth2.googleapis.com/token')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'tok-no-refresh',
+              expires_in: 3600,
+              scope: 'openid email profile https://www.googleapis.com/auth/drive',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'gsub-drive-disc',
+            email: 'levisdavid555@gmail.com',
+            name: 'Levi',
+            email_verified: true,
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const state = await encryptSecret(
+      JSON.stringify({
+        nonce: 'nonce-no-rt-disc',
+        mode: 'connect_drive',
+        includeDriveScope: true,
+        userId: '11111111-1111-4111-8111-111111111111',
+        exp: Date.now() + 60_000,
+      }),
+      process.env.ENCRYPTION_KEY!,
+    );
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`,
+      cookies: { akd_oauth_state: 'nonce-no-rt-disc' },
+    });
+
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toContain('http://localhost:5173/storage?error=');
+    expect(decodeURIComponent(res.headers.location)).toContain('refresh token');
+    expect(mockDbState.updateCalls).toBe(0);
+  });
+
+  it('should allow connect_drive callback without refresh_token when existing account retains one', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'gid';
+    process.env.GOOGLE_CLIENT_SECRET = 'gsec';
+    resetEnvCacheForTest();
+    mockDbState.sessionRow = null;
+    const validCreds = await encryptSecret(
+      JSON.stringify({
+        accessToken: 'old-tok',
+        refreshToken: 'existing-refresh-token',
+        expiresAt: Date.now() - 10_000,
+      }),
+      process.env.ENCRYPTION_KEY!,
+    );
+    mockDbState.selectQueue = [
+      [],
+      [],
+      [],
+      [{ role: 'user', driveAccessStatus: 'approved' }],
+      [
+        {
+          id: '77777777-7777-4777-8777-777777777777',
+          status: 'auth_expired',
+          credentialsEncrypted: validCreds,
+          rootFolderId: 'root-1',
+        },
+      ],
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('oauth2.googleapis.com/token')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'new-tok',
+              expires_in: 3600,
+              scope: 'openid email profile https://www.googleapis.com/auth/drive',
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('openidconnect.googleapis.com/v1/userinfo')) {
+          return new Response(
+            JSON.stringify({
+              sub: 'gsub-drive-keep',
+              email: 'levisdavid555@gmail.com',
+              name: 'Levi',
+              email_verified: true,
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('drive/v3/files/root-1')) {
+          return new Response(JSON.stringify({ id: 'root-1', trashed: false }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ storageQuota: { limit: '1000', usage: '100' } }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const state = await encryptSecret(
+      JSON.stringify({
+        nonce: 'nonce-keep-rt',
+        mode: 'connect_drive',
+        includeDriveScope: true,
+        userId: '11111111-1111-4111-8111-111111111111',
+        exp: Date.now() + 60_000,
+      }),
+      process.env.ENCRYPTION_KEY!,
+    );
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`,
+      cookies: { akd_oauth_state: 'nonce-keep-rt' },
+    });
+
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe('http://localhost:5173/storage');
+    expect(mockDbState.updateCalls).toBeGreaterThan(0);
   });
 });

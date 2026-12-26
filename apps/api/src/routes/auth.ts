@@ -589,7 +589,14 @@ export function registerAuthRoutes(app: AppHono): void {
       maxAge: 600,
     });
 
-    const url = buildGoogleAuthUrl(oauth, encryptedState, { includeDriveScope });
+    const loginHintRaw = c.req.query('login_hint');
+    const loginHintParsed =
+      mode === 'connect_drive' && loginHintRaw
+        ? z.string().trim().email().max(320).safeParse(loginHintRaw)
+        : null;
+    const loginHint = loginHintParsed?.success ? loginHintParsed.data : undefined;
+
+    const url = buildGoogleAuthUrl(oauth, encryptedState, { includeDriveScope, loginHint });
     return c.redirect(url);
   });
 
@@ -794,6 +801,12 @@ export function registerAuthRoutes(app: AppHono): void {
           refreshToken?: string;
         };
         refreshToken = prev.refreshToken || '';
+      }
+
+      if (!refreshToken) {
+        return c.redirect(
+          `${env.APP_URL}/storage?error=${encodeURIComponent('Google did not return a refresh token. Revoke AkaiDrive access at myaccount.google.com/permissions and reconnect.')}`,
+        );
       }
 
       const credsPayload = await encryptSecret(

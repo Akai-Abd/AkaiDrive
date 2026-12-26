@@ -771,14 +771,19 @@ export function StorageAccountsPage() {
                       />
                     </div>
 
-                    {acc.status === 'auth_expired' && canConnectDrive && (
-                      <a
-                        href="/api/auth/google/start?mode=connect_drive"
-                        className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center justify-center rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-amber-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/60 whitespace-nowrap"
-                      >
-                        Reconnect
-                      </a>
-                    )}
+                    {(acc.status === 'auth_expired' || acc.status === 'disconnected') &&
+                      canConnectDrive && (
+                        <a
+                          href={`/api/auth/google/start?mode=connect_drive${
+                            acc.accountEmail
+                              ? `&login_hint=${encodeURIComponent(acc.accountEmail)}`
+                              : ''
+                          }`}
+                          className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center justify-center rounded-lg bg-amber-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-amber-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/60 whitespace-nowrap"
+                        >
+                          Reconnect
+                        </a>
+                      )}
 
                     <Button
                       variant="primary"
