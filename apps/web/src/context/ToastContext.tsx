@@ -69,24 +69,14 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     [clearTimer],
   );
 
-  const enqueue = useCallback(
-    (variant: ToastVariant, message: string) => {
-      const id = nextIdRef.current++;
+  const enqueue = useCallback((variant: ToastVariant, message: string) => {
+    const id = nextIdRef.current++;
 
-      setToasts((prev) => {
-        const next = [...prev, { id, variant, message }];
-        return next.length > MAX_TOASTS ? next.slice(next.length - MAX_TOASTS) : next;
-      });
-
-      const timer = window.setTimeout(() => {
-        timersRef.current.delete(id);
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, TOAST_DURATION_MS[variant]);
-
-      timersRef.current.set(id, timer);
-    },
-    [],
-  );
+    setToasts((prev) => {
+      const next = [...prev, { id, variant, message }];
+      return next.length > MAX_TOASTS ? next.slice(next.length - MAX_TOASTS) : next;
+    });
+  }, []);
 
   useEffect(() => {
     const activeIds = new Set(toasts.map((item) => item.id));
@@ -96,6 +86,16 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         timersRef.current.delete(id);
       }
     });
+
+    for (const item of toasts) {
+      if (!timersRef.current.has(item.id)) {
+        const timer = window.setTimeout(() => {
+          timersRef.current.delete(item.id);
+          setToasts((prev) => prev.filter((existing) => existing.id !== item.id));
+        }, TOAST_DURATION_MS[item.variant]);
+        timersRef.current.set(item.id, timer);
+      }
+    }
   }, [toasts]);
 
   useEffect(() => {
