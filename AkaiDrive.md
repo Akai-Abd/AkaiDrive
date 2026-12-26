@@ -1124,7 +1124,7 @@ Administrators can configure the number of days trashed files remain recoverable
 
 ## **7.1 Application Navigation**
 
-Authenticated routes share a persistent shell (`Layout.tsx`) with a `/logo.png` brand mark, skip-to-content link, a floating glassmorphic sidebar (`h-14` header aligned with the sticky top utility bar), a `⌘K` Command Palette trigger (including `Activity`, Arrow/Enter keyboard selection, and live `/files?q=` sync even when already on `/files`), a Light/Dark theme toggle, a sidebar footer with user info and logout, global `ToastContext` notifications (`z-[60]`), and a bottom-right floating Upload Dock (`z-[25]`, strictly below mobile sidebar `z-40`, modals `z-50`, and toasts `z-[60]`, with a collapsed aggregate progress bar and `aria-live="polite"` status announcements):
+Authenticated routes share a persistent shell (`Layout.tsx`) with a `/logo.png` brand mark, skip-to-content link, a floating glassmorphic sidebar (`h-14` header aligned with the sticky top utility bar), a `⌘K` Command Palette trigger (including `Activity`, Arrow/Enter keyboard selection, and live `/files?q=` sync even when already on `/files`), a Light/Dark theme toggle, a sidebar footer with user info and logout, global `ToastContext` notifications anchored top-right below the sticky header (`z-[60]`, clear of the Upload Dock), and a bottom-right floating Upload Dock (`z-[25]`, strictly below mobile sidebar `z-40`, portaled modals `z-50`, and toasts `z-[60]`, with a collapsed aggregate progress bar and `aria-live="polite"` status announcements):
 
 - **`Workspace`**: `Dashboard` (`/`), `My Files` (`/files`), `Shared` (`/shared`), `Recycle Bin` (`/recycle-bin`)
 - **`Infrastructure`**: `Google Drives` (`/storage`), `Activity` (`/activity`)
@@ -1157,7 +1157,7 @@ Other authenticated and public pages share the same primitives (`apps/web/src/co
 - `RecycleBinPage` (`/recycle-bin`): confirmation dialogs and partial-failure feedback for bulk permanent deletes.
 - `StorageAccountsPage` (`/storage`): decluttered Google Drive cards, `DropdownMenu` actions, routing priority hint, and sync history loading state.
 - `ActivityPage` (`/activity`): humanized action/summary labels and expandable formatted JSON details.
-- `ApiKeysPage` (`/api-keys`): confirmation modal on revoke, empty state, skeleton loading, and `copyToClipboard` fallback.
+- `ApiKeysPage` (`/api-keys`): confirmation modal on revoke, empty state, skeleton loading, responsive mobile row layout (inline status badge under name on `< sm`), and `copyToClipboard` fallback.
 - `SettingsPage` (`/settings`): WAI-ARIA tabbed layout (`Profile & Routing`, `Security`, and admin-only `Administration` with pending Drive approval badge).
 
 ## **7.4 Design Principles**
@@ -1166,7 +1166,7 @@ Other authenticated and public pages share the same primitives (`apps/web/src/co
 - `.glass-panel` blur is reserved for floating shell chrome (sidebar, header, upload dock, modals); inner cards, tables, and form controls use lighter `.surface-card`, `.surface-muted`, `.table-head`, and `.input-field` classes.
 - Restrained indigo-to-cyan accents reserved for primary CTAs, active nav pills, and progress indicators.
 - Desktop-first, responsive on mobile (`100dvh` drawers, `env(safe-area-inset-bottom)` safe-area handling, zero horizontal overflow).
-- Accessibility & motion: `<MotionConfig reducedMotion="user">`, skip-to-content link, modal focus traps/scroll lock/ARIA dialog semantics, WAI-ARIA tabs/menus/combobox, `aria-live="polite"` upload status and toasts, `htmlFor`/`id` bindings, `copyToClipboard` fallback, and Light/Dark theme persistence.
+- Accessibility & motion: `<MotionConfig reducedMotion="user">`, skip-to-content link, portaled modal focus traps/scroll lock/ARIA dialog semantics (capturing trigger focus before `autoFocus`), hidden closed mobile drawer below `lg`, WAI-ARIA tabs/menus/combobox, `aria-live="polite"` upload status and toasts, `htmlFor`/`id` bindings, `copyToClipboard` fallback, and Light/Dark theme persistence.
 
 # **8. System Architecture Requirements (Implemented)**
 
