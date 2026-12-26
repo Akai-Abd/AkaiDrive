@@ -636,7 +636,7 @@ export function FilesPage() {
                 setAccountFilter(e.target.value);
                 setPage(1);
               }}
-              className="input-field py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 sm:w-auto text-xs font-medium"
+              className="input-field py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 sm:w-auto sm:max-w-[220px] text-xs font-medium"
             >
               <option value="">All accounts</option>
               {accounts.map((a) => (
@@ -683,7 +683,7 @@ export function FilesPage() {
               id={uploadDestId}
               value={manualAccountId}
               onChange={(e) => setManualAccountId(e.target.value)}
-              className="input-field py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 sm:w-auto text-xs font-medium"
+              className="input-field py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 sm:w-auto sm:max-w-[220px] text-xs font-medium"
             >
               <option value="">Upload: Auto-route (policy)</option>
               {connectedAccounts.map((a) => (
@@ -774,7 +774,7 @@ export function FilesPage() {
         )
       ) : viewMode === 'list' ? (
         <div className="rounded-2xl surface-card overflow-visible">
-          <table className="w-full table-fixed md:table-auto text-sm text-left">
+          <table className="w-full table-fixed text-sm text-left">
             <thead>
               <tr className="table-head">
                 <th className="p-2.5 sm:p-3 w-11 first:rounded-tl-2xl">
@@ -791,9 +791,9 @@ export function FilesPage() {
                   </label>
                 </th>
                 <th className="p-2.5 sm:p-3">Name</th>
-                <th className="hidden md:table-cell p-3">Size</th>
-                <th className="hidden md:table-cell p-3">Drive Account</th>
-                <th className="hidden md:table-cell p-3">Modified</th>
+                <th className="hidden md:table-cell p-3 md:w-[96px]">Size</th>
+                <th className="hidden md:table-cell p-3 md:w-[160px]">Drive Account</th>
+                <th className="hidden md:table-cell p-3 md:w-[108px]">Modified</th>
                 <th className="p-2.5 sm:p-3 text-right w-[104px] last:rounded-tr-2xl">Actions</th>
               </tr>
             </thead>
@@ -811,14 +811,14 @@ export function FilesPage() {
                       className="inline-flex w-full min-w-0 items-center gap-2 font-semibold text-indigo-600 dark:text-cyan-400 hover:underline text-left cursor-pointer"
                     >
                       <Folder className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span className="truncate md:max-w-xs lg:max-w-md">{folder.name}</span>
+                      <span className="truncate">{folder.name}</span>
                     </button>
                     <div className="md:hidden text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 truncate">
                       Virtual folder
                     </div>
                   </td>
                   <td className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400">—</td>
-                  <td className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400 text-xs">
+                  <td className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400 text-xs max-w-[160px] truncate">
                     Virtual folder
                   </td>
                   <td className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400 text-xs">—</td>
@@ -858,7 +858,7 @@ export function FilesPage() {
                         className="flex w-full min-w-0 items-center gap-2 text-left text-zinc-900 dark:text-zinc-100 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors cursor-pointer"
                       >
                         <TypeIcon className={`w-4 h-4 ${iconClass} shrink-0`} aria-hidden="true" />
-                        <span className="truncate md:max-w-xs lg:max-w-md">{file.name}</span>
+                        <span className="truncate">{file.name}</span>
                       </button>
                       <div className="md:hidden text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 truncate tabular-nums">
                         {formatBytes(file.sizeBytes)} · {file.storageAccountName}
@@ -867,7 +867,10 @@ export function FilesPage() {
                     <td className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap">
                       {formatBytes(file.sizeBytes)}
                     </td>
-                    <td className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400 text-xs">
+                    <td
+                      className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400 text-xs max-w-[160px] truncate"
+                      title={file.storageAccountName}
+                    >
                       {file.storageAccountName}
                     </td>
                     <td className="hidden md:table-cell p-3 text-zinc-500 dark:text-zinc-400 text-xs whitespace-nowrap">
@@ -901,7 +904,7 @@ export function FilesPage() {
           {folders.map((folder, index) => (
             <div
               key={folder.id}
-              className="group relative min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card hover:border-indigo-400/50 transition-colors flex flex-col justify-between gap-2.5"
+              className="group relative hover:z-20 focus-within:z-20 min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card hover:border-indigo-400/50 transition-colors flex flex-col justify-between gap-2.5"
             >
               <div className="flex items-start justify-between gap-1">
                 <button
@@ -951,7 +954,7 @@ export function FilesPage() {
             return (
               <div
                 key={file.id}
-                className={`group relative min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card transition-colors flex flex-col justify-between gap-2.5 ${
+                className={`group relative hover:z-20 focus-within:z-20 min-w-0 p-3.5 sm:p-4 rounded-2xl surface-card transition-colors flex flex-col justify-between gap-2.5 ${
                   isSelected
                     ? 'border-indigo-500/60 ring-1 ring-indigo-500/40'
                     : 'hover:border-indigo-400/50'
