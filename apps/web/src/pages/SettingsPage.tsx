@@ -2,16 +2,26 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Pencil,
   Plus,
+  RefreshCw,
   Route,
+  Send,
   Shield,
   Trash2,
   User as UserIcon,
+  Webhook,
   XCircle,
 } from 'lucide-react';
-import type { DriveAccessStatus, RoutingPolicy } from '@akaidrive/shared';
+import {
+  ALL_WEBHOOK_EVENTS,
+  type DriveAccessStatus,
+  type RoutingPolicy,
+  type WebhookEventType,
+} from '@akaidrive/shared';
 import { ConfirmModal, Modal } from '../components/Modal';
 import { Alert, Badge, Button, EmptyState, PageHeader } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
@@ -37,7 +47,39 @@ interface AdminUser {
   createdAt: string;
 }
 
-type SettingsTabId = 'profile' | 'security' | 'admin';
+type SettingsTabId = 'profile' | 'security' | 'webhooks' | 'admin';
+
+interface WebhookItem {
+  id: string;
+  name: string;
+  url: string;
+  events: WebhookEventType[];
+  isEnabled: boolean;
+  lastStatusCode: number | null;
+  lastDeliveredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface WebhookDeliveryItem {
+  id: string;
+  webhookId: string;
+  event: WebhookEventType;
+  status: 'success' | 'failure';
+  responseCode: number | null;
+  errorMessage: string | null;
+  durationMs: number;
+  createdAt: string;
+}
+
+const WEBHOOK_EVENT_LABELS: Record<WebhookEventType, string> = {
+  'file.uploaded': 'File uploaded',
+  'upload.failed': 'Upload failed',
+  'sync.conflict': 'Sync conflict detected',
+  'storage.auth_expired': 'Storage auth expired',
+  'storage.low_quota': 'Storage low quota',
+  'request.uploaded': 'Drop-zone upload completed',
+};
 
 interface RoutingRuleItem {
   id: string;
@@ -656,6 +698,606 @@ const DRIVE_ACCESS_RANK: Record<DriveAccessStatus, number> = {
   none: 3,
 };
 
+function WebhooksSection() {
+  const { toast } = useToast();
+  const nameId = useId();
+  const urlId = useId();
+  const enabledId = useId();
+  const copyTimerRef = useRef<number | null>(null);
+
+  const [webhooks, setWebhooks] = useState<WebhookItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [oneTimeSecret, setOneTimeSecret] = useState<{ name: string; secret: string } | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingHook, setEditingHook] = useState<WebhookItem | null>(null);
+  const [formName, setFormName] = useState('');
+  const [formUrl, setFormUrl] = useState('');
+  const [formEvents, setFormEvents] = useState<WebhookEventType[]>(['file.uploaded']);
+  const [formEnabled, setFormEnabled] = useState(true);
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const [busyHookId, setBusyHookId] = useState<string | null>(null);
+  const [testingHookId, setTestingHookId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<WebhookItem | null>(null);
+
+  const [expandedDeliveriesId, setExpandedDeliveriesId] = useState<string | null>(null);
+  const [deliveriesByHook, setDeliveriesByHook] = useState<Record<string, WebhookDeliveryItem[]>>(
+    {},
+  );
+  const [loadingDeliveriesId, setLoadingDeliveriesId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setLoadError('');
+    void apiRequest<WebhookItem[]>('/api/webhooks')
+      .then((rows) => {
+        if (!cancelled) setWebhooks(rows);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : 'Failed to load webhooks');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const openCreateModal = () => {
+    setEditingHook(null);
+    setFormName('');
+    setFormUrl('');
+    setFormEvents(['file.uploaded']);
+    setFormEnabled(true);
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const openEditModal = (hook: WebhookItem) => {
+    setEditingHook(hook);
+    setFormName(hook.name);
+    setFormUrl(hook.url);
+    setFormEvents([...hook.events]);
+    setFormEnabled(hook.isEnabled);
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const toggleFormEvent = (event: WebhookEventType) => {
+    setFormEvents((prev) =>
+      prev.includes(event) ? prev.filter((item) => item !== event) : [...prev, event],
+    );
+  };
+
+  const handleCopySecret = async (secret: string) => {
+    const ok = await copyToClipboard(secret);
+    if (!ok) {
+      toast.error('Unable to copy signing secret.');
+      return;
+    }
+    setCopiedSecret(true);
+    toast.success('Copied webhook signing secret.');
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopiedSecret(false), 1600);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = formName.trim();
+    const trimmedUrl = formUrl.trim();
+    if (!trimmedName) {
+      setFormError('Webhook name is required.');
+      return;
+    }
+    if (!trimmedUrl.startsWith('https://')) {
+      setFormError('Webhook URL must use HTTPS.');
+      return;
+    }
+    if (formEvents.length === 0) {
+      setFormError('Select at least one event.');
+      return;
+    }
+
+    setSaving(true);
+    setFormError('');
+    try {
+      if (editingHook) {
+        const updated = await apiRequest<WebhookItem>(`/api/webhooks/${editingHook.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name: trimmedName,
+            url: trimmedUrl,
+            events: formEvents,
+            isEnabled: formEnabled,
+          }),
+        });
+        setWebhooks((prev) => prev.map((h) => (h.id === updated.id ? updated : h)));
+        toast.success(`Updated webhook "${updated.name}".`);
+      } else {
+        const created = await apiRequest<WebhookItem & { signingSecret: string }>('/api/webhooks', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: trimmedName,
+            url: trimmedUrl,
+            events: formEvents,
+            isEnabled: formEnabled,
+          }),
+        });
+        const { signingSecret, ...item } = created;
+        setWebhooks((prev) => [item, ...prev]);
+        setOneTimeSecret({ name: item.name, secret: signingSecret });
+        setCopiedSecret(false);
+        toast.success(`Created webhook "${item.name}". Copy your signing secret now.`);
+      }
+      setModalOpen(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save webhook');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleEnabled = async (hook: WebhookItem) => {
+    setBusyHookId(hook.id);
+    try {
+      const updated = await apiRequest<WebhookItem>(`/api/webhooks/${hook.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isEnabled: !hook.isEnabled }),
+      });
+      setWebhooks((prev) => prev.map((h) => (h.id === updated.id ? updated : h)));
+      toast.success(`${updated.isEnabled ? 'Enabled' : 'Paused'} webhook "${updated.name}".`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update webhook');
+    } finally {
+      setBusyHookId(null);
+    }
+  };
+
+  const fetchDeliveries = async (hookId: string) => {
+    setLoadingDeliveriesId(hookId);
+    try {
+      const rows = await apiRequest<WebhookDeliveryItem[]>(`/api/webhooks/${hookId}/deliveries`);
+      setDeliveriesByHook((prev) => ({ ...prev, [hookId]: rows }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load deliveries');
+    } finally {
+      setLoadingDeliveriesId((current) => (current === hookId ? null : current));
+    }
+  };
+
+  const toggleDeliveries = (hookId: string) => {
+    if (expandedDeliveriesId === hookId) {
+      setExpandedDeliveriesId(null);
+      return;
+    }
+    setExpandedDeliveriesId(hookId);
+    void fetchDeliveries(hookId);
+  };
+
+  const sendTest = async (hook: WebhookItem) => {
+    setTestingHookId(hook.id);
+    try {
+      const delivery = await apiRequest<WebhookDeliveryItem>(`/api/webhooks/${hook.id}/test`, {
+        method: 'POST',
+      });
+      setWebhooks((prev) =>
+        prev.map((h) =>
+          h.id === hook.id
+            ? {
+                ...h,
+                lastStatusCode: delivery.responseCode,
+                lastDeliveredAt: delivery.createdAt,
+              }
+            : h,
+        ),
+      );
+      setDeliveriesByHook((prev) => ({
+        ...prev,
+        [hook.id]: [delivery, ...(prev[hook.id] ?? []).filter((d) => d.id !== delivery.id)].slice(
+          0,
+          50,
+        ),
+      }));
+      setExpandedDeliveriesId(hook.id);
+      if (delivery.status === 'success') {
+        toast.success(`Test delivery succeeded (HTTP ${delivery.responseCode ?? 200}).`);
+      } else {
+        toast.error(`Test delivery failed: ${delivery.errorMessage || 'Unknown error'}`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to send test webhook');
+    } finally {
+      setTestingHookId(null);
+    }
+  };
+
+  const deleteHook = async (hook: WebhookItem) => {
+    try {
+      await apiRequest(`/api/webhooks/${hook.id}`, { method: 'DELETE' });
+      setWebhooks((prev) => prev.filter((h) => h.id !== hook.id));
+      if (expandedDeliveriesId === hook.id) setExpandedDeliveriesId(null);
+      toast.success(`Deleted webhook "${hook.name}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete webhook';
+      toast.error(msg);
+      throw err instanceof Error ? err : new Error(msg);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {oneTimeSecret && (
+        <Alert tone="warning" onDismiss={() => setOneTimeSecret(null)}>
+          <div className="space-y-2">
+            <p className="font-semibold">
+              Signing secret for &ldquo;{oneTimeSecret.name}&rdquo; — shown once
+            </p>
+            <p className="text-xs opacity-90">
+              Store this secret securely to verify <code className="font-mono">X-AkaiDrive-Signature</code> HMAC-SHA256 headers.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="font-mono text-xs px-2.5 py-1.5 rounded-lg bg-zinc-900/10 dark:bg-black/40 break-all">
+                {oneTimeSecret.secret}
+              </code>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void handleCopySecret(oneTimeSecret.secret)}
+              >
+                {copiedSecret ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>{copiedSecret ? 'Copied' : 'Copy'}</span>
+              </Button>
+            </div>
+          </div>
+        </Alert>
+      )}
+
+      <div className="p-5 sm:p-6 rounded-2xl surface-card space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-bold text-zinc-900 dark:text-zinc-100">Outbound Webhooks</h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+              Receive HMAC-SHA256 signed HTTPS callbacks for uploads, conflicts, quota alerts, and drop-zones. Redirects and private IPs are blocked.
+            </p>
+          </div>
+          <Button size="sm" variant="primary" onClick={openCreateModal}>
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Add Webhook</span>
+          </Button>
+        </div>
+
+        {loadError && (
+          <Alert tone="error" onDismiss={() => setLoadError('')}>
+            {loadError}
+          </Alert>
+        )}
+
+        {loading ? (
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 py-2">Loading webhooks...</p>
+        ) : webhooks.length === 0 ? (
+          <EmptyState
+            icon={Webhook}
+            title="No outbound webhooks"
+            description="Configure an HTTPS endpoint to notify external services when AkaiDrive events happen."
+            className="py-8"
+          />
+        ) : (
+          <div className="divide-y divide-zinc-200/70 dark:divide-white/10">
+            {webhooks.map((hook) => {
+              const isExpanded = expandedDeliveriesId === hook.id;
+              const deliveries = deliveriesByHook[hook.id] ?? [];
+              const isLoadingDeliveries = loadingDeliveriesId === hook.id;
+              const statusTone =
+                hook.lastStatusCode === null
+                  ? 'neutral'
+                  : hook.lastStatusCode >= 200 && hook.lastStatusCode < 300
+                    ? 'success'
+                    : 'danger';
+
+              return (
+                <div key={hook.id} className="py-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1.5 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 truncate">
+                          {hook.name}
+                        </span>
+                        <Badge tone={hook.isEnabled ? 'success' : 'neutral'} dot>
+                          {hook.isEnabled ? 'Enabled' : 'Paused'}
+                        </Badge>
+                        {hook.lastDeliveredAt && (
+                          <Badge tone={statusTone} className="tabular-nums">
+                            {hook.lastStatusCode !== null ? `HTTP ${hook.lastStatusCode}` : 'Failed'}{' '}
+                            · {formatRelativeTime(hook.lastDeliveredAt)}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400 break-all">
+                        {hook.url}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {hook.events.map((event) => (
+                          <Badge key={event} tone="indigo">
+                            {event}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={hook.isEnabled}
+                          disabled={busyHookId === hook.id}
+                          onChange={() => void toggleEnabled(hook)}
+                          aria-label={`Toggle ${hook.name}`}
+                          className="accent-indigo-600 w-4 h-4 cursor-pointer disabled:opacity-50"
+                        />
+                        <span className="hidden sm:inline">{hook.isEnabled ? 'On' : 'Off'}</span>
+                      </label>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={testingHookId === hook.id}
+                        onClick={() => void sendTest(hook)}
+                        aria-label={`Send test to ${hook.name}`}
+                      >
+                        <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Send Test</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => toggleDeliveries(hook.id)}
+                        aria-expanded={isExpanded}
+                        aria-label={`View deliveries for ${hook.name}`}
+                      >
+                        {isExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>Deliveries</span>
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        onClick={() => openEditModal(hook)}
+                        aria-label={`Edit ${hook.name}`}
+                        title="Edit webhook"
+                      >
+                        <Pencil className="w-4 h-4" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="outline-danger"
+                        onClick={() => setDeleteTarget(hook)}
+                        aria-label={`Delete ${hook.name}`}
+                        title="Delete webhook"
+                      >
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="rounded-xl border border-zinc-200 dark:border-white/10 bg-zinc-50/70 dark:bg-black/20 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                          Recent Deliveries
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          loading={isLoadingDeliveries}
+                          onClick={() => void fetchDeliveries(hook.id)}
+                          aria-label={`Refresh deliveries for ${hook.name}`}
+                        >
+                          <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                          <span>Refresh</span>
+                        </Button>
+                      </div>
+                      {isLoadingDeliveries && deliveries.length === 0 ? (
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 py-1">
+                          Loading deliveries...
+                        </p>
+                      ) : deliveries.length === 0 ? (
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 py-1">
+                          No deliveries recorded yet.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-zinc-200/70 dark:divide-white/10">
+                          {deliveries.map((delivery) => (
+                            <div
+                              key={delivery.id}
+                              className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <Badge
+                                  tone={delivery.status === 'success' ? 'success' : 'danger'}
+                                  dot
+                                >
+                                  {delivery.status}
+                                </Badge>
+                                <span className="font-mono text-zinc-700 dark:text-zinc-300">
+                                  {delivery.event}
+                                </span>
+                                {delivery.responseCode !== null && (
+                                  <Badge tone="neutral" className="tabular-nums">
+                                    HTTP {delivery.responseCode}
+                                  </Badge>
+                                )}
+                                {delivery.errorMessage && (
+                                  <span className="text-rose-600 dark:text-rose-400 break-all">
+                                    {delivery.errorMessage}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-zinc-500 dark:text-zinc-400 tabular-nums shrink-0">
+                                {delivery.durationMs}ms · {formatRelativeTime(delivery.createdAt)}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <Modal
+        open={modalOpen}
+        onClose={() => {
+          if (!saving) setModalOpen(false);
+        }}
+        title={editingHook ? 'Edit Webhook' : 'Add Webhook'}
+        subtitle="Only public HTTPS endpoints are allowed. Signing secrets are shown once on creation."
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
+          {formError && <Alert tone="error">{formError}</Alert>}
+
+          <div>
+            <label
+              htmlFor={nameId}
+              className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+            >
+              Webhook Name
+            </label>
+            <input
+              id={nameId}
+              required
+              maxLength={120}
+              placeholder="e.g. Ops Notifications"
+              value={formName}
+              onChange={(e) => setFormName(e.target.value)}
+              className="input-field py-2"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor={urlId}
+              className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+            >
+              Payload URL (HTTPS)
+            </label>
+            <input
+              id={urlId}
+              type="url"
+              required
+              maxLength={2048}
+              placeholder="https://hooks.example.com/akaidrive"
+              value={formUrl}
+              onChange={(e) => setFormUrl(e.target.value)}
+              className="input-field py-2 font-mono text-sm"
+            />
+          </div>
+
+          <fieldset className="space-y-2">
+            <legend className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1">
+              Events
+            </legend>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {ALL_WEBHOOK_EVENTS.map((event) => {
+                const checked = formEvents.includes(event);
+                return (
+                  <label
+                    key={event}
+                    className="flex items-start gap-2 p-2 rounded-lg border border-zinc-200 dark:border-white/10 hover:bg-zinc-50 dark:hover:bg-white/[0.03] cursor-pointer text-xs"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleFormEvent(event)}
+                      className="accent-indigo-600 w-4 h-4 mt-0.5 shrink-0 cursor-pointer"
+                    />
+                    <span className="min-w-0">
+                      <span className="block font-medium text-zinc-900 dark:text-zinc-100">
+                        {WEBHOOK_EVENT_LABELS[event]}
+                      </span>
+                      <span className="block font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {event}
+                      </span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+
+          <label
+            htmlFor={enabledId}
+            className="inline-flex items-center gap-2 text-sm text-zinc-700 dark:text-zinc-300 cursor-pointer"
+          >
+            <input
+              id={enabledId}
+              type="checkbox"
+              checked={formEnabled}
+              onChange={(e) => setFormEnabled(e.target.checked)}
+              className="accent-indigo-600 w-4 h-4 cursor-pointer"
+            />
+            <span>Webhook enabled</span>
+          </label>
+
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" onClick={() => setModalOpen(false)} disabled={saving}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" loading={saving}>
+              {saving ? 'Saving...' : editingHook ? 'Save Webhook' : 'Create Webhook'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="Delete Webhook"
+        message={
+          deleteTarget
+            ? `Delete webhook "${deleteTarget.name}" and its delivery history? This cannot be undone.`
+            : 'Delete this webhook?'
+        }
+        confirmLabel="Delete Webhook"
+        danger
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await deleteHook(deleteTarget);
+        }}
+      />
+    </div>
+  );
+}
+
 export function SettingsPage() {
   const { user, refreshUser } = useAuth();
   const { toast } = useToast();
@@ -794,6 +1436,7 @@ export function SettingsPage() {
   const tabs: Array<{ id: SettingsTabId; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
     { id: 'profile', label: 'Profile & Routing', icon: UserIcon },
     { id: 'security', label: 'Security', icon: Shield },
+    { id: 'webhooks', label: 'Webhooks', icon: Webhook },
     ...(isAdmin
       ? [{ id: 'admin' as const, label: 'Administration', icon: CheckCircle2, badge: pendingDriveCount }]
       : []),
@@ -1005,8 +1648,8 @@ export function SettingsPage() {
         title="Settings"
         description={
           isAdmin
-            ? 'Profile, upload routing preferences, security, and administration.'
-            : 'Profile, upload routing preferences, and account security.'
+            ? 'Profile, upload routing preferences, security, webhooks, and administration.'
+            : 'Profile, upload routing preferences, security, and webhooks.'
         }
       />
 
@@ -1179,6 +1822,18 @@ export function SettingsPage() {
               {savingPassword ? 'Updating...' : 'Update Password'}
             </Button>
           </form>
+        </div>
+      )}
+
+      {currentTab === 'webhooks' && (
+        <div
+          id={panelDomId('webhooks')}
+          role="tabpanel"
+          aria-labelledby={tabDomId('webhooks')}
+          tabIndex={0}
+          className="focus:outline-none"
+        >
+          <WebhooksSection />
         </div>
       )}
 

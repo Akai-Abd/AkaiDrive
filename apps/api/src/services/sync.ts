@@ -1,5 +1,6 @@
 import { and, asc, eq, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { ConflictResolution } from '@akaidrive/shared';
+import { scheduleBackground } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
 import { files, storageAccounts, syncJobs } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
@@ -7,6 +8,7 @@ import { getFileExtension, splitFileName } from '../lib/validation.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import { isAuthExpiredError } from './google-oauth.js';
 import { getRecycleRetentionDays } from './settings.js';
+import { dispatchWebhookEvent } from './webhooks.js';
 
 const SYNC_LEASE_MS = 10 * 60 * 1000;
 
@@ -165,6 +167,13 @@ export async function syncStorageAccount(
 
     type BatchItem = Parameters<typeof db.batch>[0][number];
     const pendingWrites: BatchItem[] = [];
+    const detectedConflicts: Array<{
+      fileId: string;
+      name: string;
+      providerName: string;
+      providerSizeBytes: number;
+      storageAccountId: string;
+    }> = [];
 
     for (const change of changes) {
       try {
@@ -276,6 +285,15 @@ export async function syncStorageAccount(
                 })
                 .where(eq(files.id, existing.id)),
             );
+            if (existing.status !== 'conflict') {
+              detectedConflicts.push({
+                fileId: existing.id,
+                name: existing.name,
+                providerName: remote.name,
+                providerSizeBytes: remote.sizeBytes,
+                storageAccountId: account.id,
+              });
+            }
             changesCount += 1;
           } else if (remoteChanged) {
             const ext = getFileExtension(remote.name);
@@ -308,6 +326,10 @@ export async function syncStorageAccount(
     for (let i = 0; i < pendingWrites.length; i += 50) {
       const chunk = pendingWrites.slice(i, i + 50);
       await db.batch(chunk as unknown as [Parameters<typeof db.batch>[0][0], ...Parameters<typeof db.batch>[0]]);
+    }
+
+    for (const conflict of detectedConflicts) {
+      scheduleBackground(dispatchWebhookEvent(userId, 'sync.conflict', conflict, db));
     }
 
     const now = new Date();

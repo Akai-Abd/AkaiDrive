@@ -1,11 +1,13 @@
 import type { ProviderStatus } from '@akaidrive/shared';
 import { and, asc, eq, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { scheduleBackground } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
 import { storageAccounts, users } from '../db/schema.js';
 import { recordActivity } from '../lib/activity.js';
 import { sendMail } from '../lib/mailer.js';
 import { createProviderAdapter, type StorageAccountRow } from '../providers/factory.js';
 import { isAuthExpiredError } from './google-oauth.js';
+import { dispatchWebhookEvent } from './webhooks.js';
 
 export const DEFAULT_QUOTA_REFRESH_STALE_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -174,6 +176,22 @@ async function dispatchAlertIfNeeded(
       },
     },
     db,
+  );
+
+  scheduleBackground(
+    dispatchWebhookEvent(
+      account.userId,
+      decision.reason === 'auth_expired' ? 'storage.auth_expired' : 'storage.low_quota',
+      {
+        accountId: account.id,
+        displayName: account.displayName,
+        accountEmail: account.accountEmail,
+        quotaTotalBytes: state.quotaTotalBytes,
+        quotaUsedBytes: state.quotaUsedBytes,
+        lowSpaceAlertPct: account.lowSpaceAlertPct,
+      },
+      db,
+    ),
   );
 
   return true;

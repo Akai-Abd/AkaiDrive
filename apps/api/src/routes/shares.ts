@@ -33,6 +33,7 @@ import {
   verifyShareUnlockCookie,
 } from '../services/sharing.js';
 import { initiateUpload, processUploadChunk, UploadChunkError } from '../services/uploads.js';
+import { dispatchWebhookEvent } from '../services/webhooks.js';
 import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
 
 const MAX_CHUNK_REQUEST_BYTES = 64 * 1024 * 1024; // Must stay below Cloudflare's 100 MB request cap
@@ -1184,7 +1185,20 @@ export function registerSharesRoutes(app: AppHono): void {
       });
 
       if (result.completed) {
-        // Task 10 hook: dispatch 'request.uploaded' webhook event here.
+        scheduleBackground(
+          dispatchWebhookEvent(
+            share.ownerId,
+            'request.uploaded',
+            {
+              shareId: share.id,
+              folderId: share.folderId,
+              fileId: result.file.id,
+              fileName: result.file.name,
+              sizeBytes: result.file.sizeBytes,
+            },
+            db,
+          ),
+        );
         await recordActivity(
           {
             userId: share.ownerId,

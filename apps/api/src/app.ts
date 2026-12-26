@@ -11,6 +11,7 @@ import { registerRoutingRulesRoutes } from './routes/routing-rules.js';
 import { registerSharesRoutes } from './routes/shares.js';
 import { registerStorageRoutes } from './routes/storage.js';
 import { registerUploadRoutes } from './routes/uploads.js';
+import { registerWebhookRoutes } from './routes/webhooks.js';
 import type { HonoAppEnv } from './types/hono.js';
 
 export function buildApp() {
@@ -39,6 +40,7 @@ export function buildApp() {
   registerFileRoutes(app);
   registerMigrationRoutes(app);
   registerRoutingRulesRoutes(app);
+  registerWebhookRoutes(app);
   registerDashboardRoutes(app);
   registerSharesRoutes(app);
   registerAdminAndKeyRoutes(app);

@@ -10,6 +10,7 @@ import { DEFAULT_UPLOAD_CHUNK_SIZE, streamInChunks } from './chunker.js';
 import { isAuthExpiredError } from './google-oauth.js';
 import { reserveDestinationAndCreateUpload, RoutingError } from './routing.js';
 import { getUserAccessForFolder } from './sharing.js';
+import { dispatchWebhookEvent } from './webhooks.js';
 
 const GOOGLE_DRIVE_CHUNK_ALIGN_BYTES = 256 * 1024;
 const ACTIVE_UPLOAD_TTL_MS = 60 * 60 * 1000;
@@ -188,6 +189,21 @@ export async function initiateUpload(input: {
       });
     }
 
+    scheduleBackground(
+      dispatchWebhookEvent(
+        input.userId,
+        'upload.failed',
+        {
+          uploadId: upload.id,
+          fileName: upload.fileName,
+          storageAccountId: account.id,
+          errorCode,
+          errorMessage: message,
+        },
+        db,
+      ),
+    );
+
     throw new RoutingError('PROVIDER_UNAVAILABLE', message);
   }
 }
@@ -233,6 +249,22 @@ async function completeUploadSession(
       },
     },
     db,
+  );
+
+  scheduleBackground(
+    dispatchWebhookEvent(
+      upload.userId,
+      'file.uploaded',
+      {
+        fileId: fileRow.id,
+        name: fileRow.name,
+        mimeType: fileRow.mimeType,
+        sizeBytes: fileRow.sizeBytes,
+        folderId: fileRow.folderId,
+        storageAccountId: upload.storageAccountId,
+      },
+      db,
+    ),
   );
 
   return { upload: { ...upload, status: 'completed' as const, fileId: fileRow.id }, file: fileRow };
@@ -298,6 +330,23 @@ async function failUploadSession(
     },
     db,
   );
+
+  if (errorCode !== 'PROVIDER_FAILOVER_ELIGIBLE') {
+    scheduleBackground(
+      dispatchWebhookEvent(
+        upload.userId,
+        'upload.failed',
+        {
+          uploadId: upload.id,
+          fileName: upload.fileName,
+          storageAccountId: upload.storageAccountId,
+          errorCode,
+          errorMessage: message,
+        },
+        db,
+      ),
+    );
+  }
 
   throw err;
 }
