@@ -213,38 +213,44 @@ export function ApiKeysPage() {
           <table className="w-full text-sm text-left">
             <thead className="table-head">
               <tr>
-                <th className="p-3.5">Name</th>
-                <th className="hidden sm:table-cell p-3.5">Prefix</th>
-                <th className="hidden sm:table-cell p-3.5">Last Used</th>
-                <th className="p-3.5">Status</th>
-                <th className="p-3.5 text-right">Action</th>
+                <th className="p-2.5 sm:p-3.5">Name</th>
+                <th className="hidden sm:table-cell p-2.5 sm:p-3.5">Prefix</th>
+                <th className="hidden sm:table-cell p-2.5 sm:p-3.5">Last Used</th>
+                <th className="hidden sm:table-cell p-2.5 sm:p-3.5">Status</th>
+                <th className="p-2.5 sm:p-3.5 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-200/70 dark:divide-white/5">
               {keys.map((apiKey) => (
                 <tr key={apiKey.id}>
-                  <td className="p-3.5 font-medium text-zinc-900 dark:text-zinc-100">
+                  <td className="p-2.5 sm:p-3.5 font-medium text-zinc-900 dark:text-zinc-100">
                     <div>{apiKey.name}</div>
-                    <div className="sm:hidden mt-0.5 text-xs font-normal text-zinc-500 dark:text-zinc-400 font-mono">
-                      {apiKey.keyPrefix}... · {formatRelativeTime(apiKey.lastUsedAt)}
+                    <div className="sm:hidden mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-normal text-zinc-500 dark:text-zinc-400">
+                      <span className="font-mono">
+                        {apiKey.keyPrefix}... · {formatRelativeTime(apiKey.lastUsedAt)}
+                      </span>
+                      <Badge tone={apiKey.revokedAt ? 'danger' : 'success'} dot>
+                        {apiKey.revokedAt ? 'Revoked' : 'Active'}
+                      </Badge>
                     </div>
                   </td>
-                  <td className="hidden sm:table-cell p-3.5 font-mono text-xs text-zinc-600 dark:text-zinc-300">
+                  <td className="hidden sm:table-cell p-2.5 sm:p-3.5 font-mono text-xs text-zinc-600 dark:text-zinc-300">
                     {apiKey.keyPrefix}...
                   </td>
-                  <td className="hidden sm:table-cell p-3.5 text-xs text-zinc-500 dark:text-zinc-400">
+                  <td className="hidden sm:table-cell p-2.5 sm:p-3.5 text-xs text-zinc-500 dark:text-zinc-400">
                     {formatRelativeTime(apiKey.lastUsedAt)}
                   </td>
-                  <td className="p-3.5">
+                  <td className="hidden sm:table-cell p-2.5 sm:p-3.5">
                     <Badge tone={apiKey.revokedAt ? 'danger' : 'success'} dot>
                       {apiKey.revokedAt ? 'Revoked' : 'Active'}
                     </Badge>
                   </td>
-                  <td className="p-3.5 text-right">
+                  <td className="p-2.5 sm:p-3.5 text-right">
                     {!apiKey.revokedAt && (
                       <Button
                         variant="outline-danger"
                         size="sm"
+                        aria-label={`Revoke ${apiKey.name}`}
                         onClick={() => setRevokeTarget(apiKey)}
                       >
                         <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />

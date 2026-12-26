@@ -29,6 +29,49 @@ interface PublicShareResponse {
 
 const EMPTY_FOLDER_TRAIL: Array<{ id: string; name: string }> = [];
 
+function ShareHeader({
+  theme,
+  onToggleTheme,
+  subtitle,
+}: {
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  subtitle?: string;
+}) {
+  return (
+    <header className="flex items-center justify-between gap-2 glass-panel rounded-2xl px-4 sm:px-5 py-3 sm:py-3.5">
+      <div className="flex items-center gap-2.5 font-bold">
+        <img
+          src="/logo.png"
+          alt="AkaiDrive"
+          className="w-7 h-7 rounded-lg object-contain shrink-0"
+        />
+        <span>AkaiDrive Shared</span>
+      </div>
+      <div className="flex items-center gap-3">
+        {subtitle && (
+          <span className="hidden sm:inline text-xs text-zinc-500 dark:text-zinc-400">
+            {subtitle}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-zinc-200/80 dark:border-white/[0.08] bg-white/60 dark:bg-white/[0.04] text-zinc-600 dark:text-zinc-300 hover:border-indigo-400/60 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/70"
+          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+        >
+          {theme === 'dark' ? (
+            <Sun className="w-4 h-4" aria-hidden="true" />
+          ) : (
+            <Moon className="w-4 h-4" aria-hidden="true" />
+          )}
+        </button>
+      </div>
+    </header>
+  );
+}
+
 export function PublicSharePage({ embed = false }: { embed?: boolean }) {
   const { token } = useParams<{ token: string }>();
   const { theme, toggleTheme } = useAuth();
@@ -177,14 +220,25 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
 
   if (!data) {
     return (
-      <div className="min-h-dvh flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100">
-        <div className="glass-panel rounded-2xl p-8 max-w-md w-full text-center space-y-3">
-          <h1 className="text-lg font-bold">Share Unavailable</h1>
-          <Alert tone="error">{error || 'This link is invalid or expired.'}</Alert>
-          <div className="pt-1 flex justify-center">
-            <Button variant="secondary" size="sm" onClick={() => void load()}>
-              Retry
-            </Button>
+      <div
+        className={`min-h-dvh flex flex-col ${
+          embed ? 'p-2.5 sm:p-3' : 'p-3.5 sm:p-6 md:p-10'
+        } bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100`}
+      >
+        {!embed && (
+          <div className="max-w-5xl w-full mx-auto">
+            <ShareHeader theme={theme} onToggleTheme={toggleTheme} />
+          </div>
+        )}
+        <div className="flex-1 flex items-center justify-center py-6">
+          <div className="glass-panel rounded-2xl p-8 max-w-md w-full text-center space-y-3">
+            <h1 className="text-lg font-bold">Share Unavailable</h1>
+            <Alert tone="error">{error || 'This link is invalid or expired.'}</Alert>
+            <div className="pt-1 flex justify-center">
+              <Button variant="secondary" size="sm" onClick={() => void load()}>
+                Retry
+              </Button>
+            </div>
           </div>
         </div>
       </div>
@@ -193,42 +247,53 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
 
   if (data.locked) {
     return (
-      <div className="min-h-dvh flex items-center justify-center p-4 bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100">
-        <form onSubmit={(e) => void unlock(e)} className="glass-panel rounded-2xl p-7 max-w-sm w-full space-y-4">
-          <div className="flex items-center gap-2.5">
-            <div className="p-2 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
-              <Lock className="w-5 h-5" aria-hidden="true" />
+      <div
+        className={`min-h-dvh flex flex-col ${
+          embed ? 'p-2.5 sm:p-3' : 'p-3.5 sm:p-6 md:p-10'
+        } bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100`}
+      >
+        {!embed && (
+          <div className="max-w-5xl w-full mx-auto">
+            <ShareHeader theme={theme} onToggleTheme={toggleTheme} />
+          </div>
+        )}
+        <div className="flex-1 flex items-center justify-center py-6">
+          <form onSubmit={(e) => void unlock(e)} className="glass-panel rounded-2xl p-7 max-w-sm w-full space-y-4">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
+                <Lock className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h1 className="font-bold">Protected Share</h1>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Enter the share password to continue
+                </p>
+              </div>
             </div>
+            {error && <Alert tone="error">{error}</Alert>}
             <div>
-              <h1 className="font-bold">Protected Share</h1>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Enter the share password to continue
-              </p>
+              <label
+                htmlFor={passwordId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1.5"
+              >
+                Password
+              </label>
+              <input
+                id={passwordId}
+                type="password"
+                required
+                autoComplete="current-password"
+                placeholder="Share password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="input-field py-2.5"
+              />
             </div>
-          </div>
-          {error && <Alert tone="error">{error}</Alert>}
-          <div>
-            <label
-              htmlFor={passwordId}
-              className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1.5"
-            >
-              Password
-            </label>
-            <input
-              id={passwordId}
-              type="password"
-              required
-              autoComplete="current-password"
-              placeholder="Share password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="input-field py-2.5"
-            />
-          </div>
-          <Button type="submit" variant="primary" loading={unlockBusy} className="w-full">
-            {unlockBusy ? 'Unlocking...' : 'Unlock'}
-          </Button>
-        </form>
+            <Button type="submit" variant="primary" loading={unlockBusy} className="w-full">
+              {unlockBusy ? 'Unlocking...' : 'Unlock'}
+            </Button>
+          </form>
+        </div>
       </div>
     );
   }
@@ -246,34 +311,11 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
     >
       <div className="max-w-5xl mx-auto space-y-4 sm:space-y-5">
         {!embed && (
-          <header className="flex items-center justify-between gap-2 glass-panel rounded-2xl px-4 sm:px-5 py-3 sm:py-3.5">
-            <div className="flex items-center gap-2.5 font-bold">
-              <img
-                src="/logo.png"
-                alt="AkaiDrive"
-                className="w-7 h-7 rounded-lg object-contain shrink-0"
-              />
-              <span>AkaiDrive Shared</span>
-            </div>
-            <div className="flex items-center gap-3">
-              <span className="hidden sm:inline text-xs text-zinc-500 dark:text-zinc-400">
-                {data.allowDownload ? 'View & Download' : 'View only'}
-              </span>
-              <button
-                type="button"
-                onClick={toggleTheme}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-zinc-200/80 dark:border-white/[0.08] bg-white/60 dark:bg-white/[0.04] text-zinc-600 dark:text-zinc-300 hover:border-indigo-400/60 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/70"
-                aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-                title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              >
-                {theme === 'dark' ? (
-                  <Sun className="w-4 h-4" aria-hidden="true" />
-                ) : (
-                  <Moon className="w-4 h-4" aria-hidden="true" />
-                )}
-              </button>
-            </div>
-          </header>
+          <ShareHeader
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            subtitle={data.allowDownload ? 'View & Download' : 'View only'}
+          />
         )}
 
         {data.type === 'file' && data.file ? (

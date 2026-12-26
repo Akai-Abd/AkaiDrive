@@ -446,7 +446,7 @@ export function Layout() {
                         <button
                           type="button"
                           onClick={() => void cancelTask(t.localId)}
-                          className="text-rose-600 dark:text-rose-400 hover:underline rounded px-1 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/70 cursor-pointer"
+                          className="inline-flex items-center justify-center min-h-[32px] px-2 text-rose-600 dark:text-rose-400 hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/70 cursor-pointer"
                         >
                           Cancel
                         </button>
@@ -455,7 +455,7 @@ export function Layout() {
                         <button
                           type="button"
                           onClick={() => retryTask(t.localId)}
-                          className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline rounded px-1 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/70 cursor-pointer"
+                          className="inline-flex items-center justify-center gap-1 min-h-[32px] px-2 text-indigo-600 dark:text-indigo-400 hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/70 cursor-pointer"
                         >
                           <RotateCcw className="w-3 h-3" aria-hidden="true" /> Retry
                         </button>

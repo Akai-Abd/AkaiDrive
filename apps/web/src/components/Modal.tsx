@@ -35,15 +35,25 @@ export function useDialogFocusAndScrollLock(
 ) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const previousFocusedRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  // Capture trigger focus on false -> true before commit so child autoFocus inputs do not replace it.
+  if (open && !wasOpenRef.current) {
+    previousFocusedRef.current =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
+  wasOpenRef.current = open;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || typeof document === 'undefined') return;
 
     const dialogToken = Symbol('dialog');
     activeDialogStack.push(dialogToken);
 
-    const previousFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousFocused = previousFocusedRef.current;
 
     if (openScrollLocks === 0) {
       savedBodyOverflow = document.body.style.overflow;
@@ -117,6 +127,9 @@ export function useDialogFocusAndScrollLock(
 
       if (previousFocused && previousFocused.isConnected) {
         previousFocused.focus({ preventScroll: true });
+      }
+      if (!wasOpenRef.current) {
+        previousFocusedRef.current = null;
       }
     };
   }, [open, containerRef]);

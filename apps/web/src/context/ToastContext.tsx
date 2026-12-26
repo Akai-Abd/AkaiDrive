@@ -126,7 +126,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         aria-live="polite"
         aria-relevant="additions text"
         aria-atomic="false"
-        className="pointer-events-none fixed bottom-4 left-4 right-4 z-[60] flex flex-col items-end gap-2 safe-pb sm:left-auto"
+        className="pointer-events-none fixed top-[max(4.75rem,calc(env(safe-area-inset-top)+4rem))] left-3 right-3 z-[60] flex flex-col items-end gap-2 sm:left-auto sm:right-4"
       >
         <AnimatePresence initial={false}>
           {toasts.map((item) => {
@@ -135,9 +135,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               <motion.div
                 key={item.id}
                 layout
-                initial={{ opacity: 0, y: 12, scale: 0.96 }}
+                initial={{ opacity: 0, y: -12, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 8, scale: 0.96 }}
+                exit={{ opacity: 0, y: -8, scale: 0.96 }}
                 transition={{ duration: 0.18, ease: 'easeOut' }}
                 className={`pointer-events-auto flex w-full items-start gap-2.5 rounded-xl border bg-white/95 px-3.5 py-3 text-sm text-zinc-900 shadow-lg shadow-zinc-950/10 backdrop-blur-md dark:bg-zinc-900/95 dark:text-zinc-100 dark:shadow-black/50 sm:w-auto sm:min-w-[280px] sm:max-w-sm ${borderClass}`}
               >
