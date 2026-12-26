@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import { ConfirmModal } from '../components/Modal';
+import { Alert, Badge, Button, EmptyState, PageHeader, TableSkeleton } from '../components/ui';
+import { useToast } from '../context/ToastContext';
 import { apiRequest } from '../lib/api';
 import { formatBytes, formatRelativeTime } from '../lib/format';
 
@@ -18,12 +20,16 @@ export function RecycleBinPage() {
   const [missingFiles, setMissingFiles] = useState<TrashedFile[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
   const [error, setError] = useState('');
   const [purgeTarget, setPurgeTarget] = useState<TrashedFile | null>(null);
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const { toast } = useToast();
+
+  const load = useCallback(async (options?: { showSkeleton?: boolean }) => {
+    const showSkeleton = options?.showSkeleton ?? true;
+    if (showSkeleton) setLoading(true);
     setError('');
     try {
       const [trashedRes, missingRes] = await Promise.all([
@@ -41,16 +47,31 @@ export function RecycleBinPage() {
   }, []);
 
   useEffect(() => {
-    void load();
+    void load({ showSkeleton: true });
   }, [load]);
 
-  const restore = async (id: string) => {
+  const setFileBusy = (id: string, busy: boolean) => {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const restore = async (file: TrashedFile) => {
+    setFileBusy(file.id, true);
     setError('');
     try {
-      await apiRequest(`/api/files/${id}/restore`, { method: 'POST' });
-      await load();
+      await apiRequest(`/api/files/${file.id}/restore`, { method: 'POST' });
+      toast.success(`Restored "${file.name}".`);
+      await load({ showSkeleton: false });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Restore failed');
+      const message = err instanceof Error ? err.message : 'Restore failed';
+      setError(message);
+      toast.error(message);
+    } finally {
+      setFileBusy(file.id, false);
     }
   };
 
@@ -64,196 +85,285 @@ export function RecycleBinPage() {
   };
 
   const allListedIds = [...files, ...missingFiles].map((f) => f.id);
-  const allSelected = allListedIds.length > 0 && allListedIds.every((id) => selectedIds.has(id));
+  const allTrashedSelected = files.length > 0 && files.every((f) => selectedIds.has(f.id));
+  const allMissingSelected =
+    missingFiles.length > 0 && missingFiles.every((f) => selectedIds.has(f.id));
 
-  const toggleSelectAll = () => {
-    if (allSelected) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(allListedIds));
-    }
+  const toggleSelectGroup = (group: TrashedFile[]) => {
+    const groupSelected = group.length > 0 && group.every((f) => selectedIds.has(f.id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const item of group) {
+        if (groupSelected) next.delete(item.id);
+        else next.add(item.id);
+      }
+      return next;
+    });
   };
 
   const runBulkPermanentDelete = async (ids: string[]) => {
-    for (let i = 0; i < ids.length; i += 200) {
-      await apiRequest('/api/files/bulk', {
-        method: 'POST',
-        body: JSON.stringify({
-          action: 'permanent_delete',
-          fileIds: ids.slice(i, i + 200),
-        }),
-      });
+    setError('');
+    let deletedCount = 0;
+    try {
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        await apiRequest('/api/files/bulk', {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'permanent_delete',
+            fileIds: chunk,
+          }),
+        });
+        deletedCount += chunk.length;
+      }
+      toast.success(
+        `Permanently deleted ${deletedCount} file${deletedCount === 1 ? '' : 's'}.`,
+      );
+      await load({ showSkeleton: false });
+    } catch (err) {
+      const baseMessage = err instanceof Error ? err.message : 'Permanent delete failed';
+      const message =
+        deletedCount > 0
+          ? `${baseMessage} (${deletedCount} of ${ids.length} deleted before failure)`
+          : baseMessage;
+      if (deletedCount > 0) {
+        await load({ showSkeleton: false });
+      }
+      setError(message);
+      toast.error(message);
+      throw new Error(message);
     }
-    await load();
   };
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-extrabold tracking-tight">Recycle Bin</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            Deleted files remain recoverable until their configured retention period expires.
-          </p>
-        </div>
-
-        {allListedIds.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            {selectedIds.size > 0 && (
-              <button
-                type="button"
-                onClick={() => setBulkDeleteIds(Array.from(selectedIds))}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold shadow-lg shadow-rose-500/25"
+      <PageHeader
+        title="Recycle Bin"
+        description="Deleted files remain recoverable until their configured retention period expires."
+        actions={
+          allListedIds.length > 0 ? (
+            <>
+              {selectedIds.size > 0 && (
+                <Button
+                  variant="danger"
+                  onClick={() => setBulkDeleteIds(Array.from(selectedIds))}
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  Delete Selected Forever (<span className="tabular-nums">{selectedIds.size}</span>)
+                </Button>
+              )}
+              <Button
+                variant="outline-danger"
+                onClick={() => setBulkDeleteIds(allListedIds)}
               >
-                <Trash2 className="w-4 h-4" /> Delete Selected Forever ({selectedIds.size})
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setBulkDeleteIds(allListedIds)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-500 hover:bg-rose-500/10 text-sm font-semibold"
-            >
-              <Trash2 className="w-4 h-4" /> Empty Bin ({allListedIds.length})
-            </button>
-          </div>
-        )}
-      </div>
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                Empty Bin (<span className="tabular-nums">{allListedIds.length}</span>)
+              </Button>
+            </>
+          ) : undefined
+        }
+      />
 
       {error && (
-        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-sm">
+        <Alert tone="error" onDismiss={() => setError('')}>
           {error}
-        </div>
+        </Alert>
       )}
 
       {loading ? (
-        <div className="h-40 rounded-2xl glass-panel animate-pulse" />
+        <TableSkeleton rows={5} cols={6} />
       ) : files.length === 0 && missingFiles.length === 0 ? (
-        <div className="p-10 rounded-2xl glass-panel border-dashed text-center text-sm text-slate-500">
-          Recycle bin is empty.
-        </div>
+        <EmptyState
+          icon={Trash2}
+          title="Recycle bin is empty"
+          description="Files you delete remain here until their retention period expires or you remove them forever."
+        />
       ) : (
         <div className="space-y-6">
           {files.length > 0 && (
-            <div className="rounded-2xl glass-panel overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
-                  <tr>
-                    <th className="p-3 w-8">
-                      <input
-                        type="checkbox"
-                        checked={allSelected}
-                        onChange={toggleSelectAll}
-                        aria-label="Select all trashed files"
-                        className="accent-indigo-600"
-                      />
-                    </th>
-                    <th className="p-3">File</th>
-                    <th className="hidden md:table-cell p-3">Size</th>
-                    <th className="hidden md:table-cell p-3">Drive Account</th>
-                    <th className="hidden md:table-cell p-3">Deleted</th>
-                    <th className="p-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
-                  {files.map((f) => (
-                    <tr key={f.id}>
-                      <td className="p-3 align-top md:align-middle">
+            <div className="space-y-2.5">
+              {missingFiles.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Trashed Files
+                  </h2>
+                  <Badge tone="neutral">
+                    <span className="tabular-nums">{files.length}</span>
+                  </Badge>
+                </div>
+              )}
+              <div className="surface-card overflow-x-auto rounded-2xl">
+                <table className="w-full text-left text-sm">
+                  <thead className="table-head">
+                    <tr>
+                      <th className="w-10 p-3">
                         <input
                           type="checkbox"
-                          checked={selectedIds.has(f.id)}
-                          onChange={() => toggleSelect(f.id)}
-                          className="accent-indigo-600 mt-1 md:mt-0"
+                          checked={allTrashedSelected}
+                          onChange={() => toggleSelectGroup(files)}
+                          aria-label="Select all trashed files"
+                          className="accent-indigo-600 cursor-pointer"
                         />
-                      </td>
-                      <td className="p-3 font-medium min-w-0">
-                        <div className="break-words">{f.name}</div>
-                        <div className="md:hidden text-xs text-slate-500 mt-0.5">
-                          {formatBytes(f.sizeBytes)} · {f.storageAccountName} · {formatRelativeTime(f.deletedAt)}
-                        </div>
-                      </td>
-                      <td className="hidden md:table-cell p-3 text-slate-500">{formatBytes(f.sizeBytes)}</td>
-                      <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{f.storageAccountName}</td>
-                      <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{formatRelativeTime(f.deletedAt)}</td>
-                      <td className="p-3 text-right">
-                        <div className="inline-flex flex-wrap justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void restore(f.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-xs hover:bg-slate-500/10"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" /> Restore
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPurgeTarget(f)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" /> Delete Forever
-                          </button>
-                        </div>
-                      </td>
+                      </th>
+                      <th className="p-3">File</th>
+                      <th className="hidden p-3 md:table-cell">Size</th>
+                      <th className="hidden p-3 md:table-cell">Drive Account</th>
+                      <th className="hidden p-3 md:table-cell">Deleted</th>
+                      <th className="p-3 text-right">Actions</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-200/70 dark:divide-white/5">
+                    {files.map((f) => {
+                      const isBusy = busyIds.has(f.id);
+                      return (
+                        <tr
+                          key={f.id}
+                          className="transition-colors hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]"
+                        >
+                          <td className="p-3 align-top md:align-middle">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.has(f.id)}
+                              onChange={() => toggleSelect(f.id)}
+                              aria-label={`Select ${f.name}`}
+                              className="mt-1 accent-indigo-600 cursor-pointer md:mt-0"
+                            />
+                          </td>
+                          <td className="min-w-0 p-3 font-medium text-zinc-900 dark:text-zinc-100">
+                            <div className="break-words">{f.name}</div>
+                            <div className="mt-0.5 text-xs font-normal text-zinc-500 dark:text-zinc-400 md:hidden">
+                              <span className="tabular-nums">{formatBytes(f.sizeBytes)}</span> ·{' '}
+                              {f.storageAccountName} · {formatRelativeTime(f.deletedAt)}
+                            </div>
+                          </td>
+                          <td className="hidden p-3 tabular-nums text-zinc-500 dark:text-zinc-400 md:table-cell">
+                            {formatBytes(f.sizeBytes)}
+                          </td>
+                          <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 md:table-cell">
+                            {f.storageAccountName}
+                          </td>
+                          <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 md:table-cell">
+                            {formatRelativeTime(f.deletedAt)}
+                          </td>
+                          <td className="p-3 text-right">
+                            <div className="inline-flex flex-wrap justify-end gap-1.5">
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                loading={isBusy}
+                                onClick={() => void restore(f)}
+                              >
+                                {!isBusy && <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                                Restore
+                              </Button>
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                disabled={isBusy}
+                                onClick={() => setPurgeTarget(f)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                Delete Forever
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
           {missingFiles.length > 0 && (
-            <div className="space-y-2">
-              <h2 className="text-sm font-bold text-amber-500">
-                Marked Unavailable / Missing ({missingFiles.length})
-              </h2>
-              <div className="rounded-2xl glass-panel overflow-x-auto border border-amber-400/30">
-                <table className="w-full text-sm text-left">
-                  <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Marked Unavailable / Missing
+                </h2>
+                <Badge tone="warning" dot>
+                  <span className="tabular-nums">{missingFiles.length}</span> missing
+                </Badge>
+              </div>
+              <Alert tone="warning">
+                These files could not be located in Google Drive during sync. Try restoring if the
+                file is back, or remove the stale record.
+              </Alert>
+              <div className="surface-card overflow-x-auto rounded-2xl border-amber-500/30">
+                <table className="w-full text-left text-sm">
+                  <thead className="table-head">
                     <tr>
-                      <th className="p-3 w-8"></th>
+                      <th className="w-10 p-3">
+                        <input
+                          type="checkbox"
+                          checked={allMissingSelected}
+                          onChange={() => toggleSelectGroup(missingFiles)}
+                          aria-label="Select all missing files"
+                          className="accent-indigo-600 cursor-pointer"
+                        />
+                      </th>
                       <th className="p-3">File</th>
-                      <th className="hidden md:table-cell p-3">Size</th>
-                      <th className="hidden md:table-cell p-3">Drive Account</th>
+                      <th className="hidden p-3 md:table-cell">Size</th>
+                      <th className="hidden p-3 md:table-cell">Drive Account</th>
                       <th className="p-3 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
-                    {missingFiles.map((f) => (
-                      <tr key={f.id}>
-                        <td className="p-3 align-top md:align-middle">
-                          <input
-                            type="checkbox"
-                            checked={selectedIds.has(f.id)}
-                            onChange={() => toggleSelect(f.id)}
-                            className="accent-indigo-600 mt-1 md:mt-0"
-                          />
-                        </td>
-                        <td className="p-3 font-medium min-w-0">
-                          <div className="break-words">{f.name}</div>
-                          <div className="md:hidden text-xs text-slate-500 mt-0.5">
-                            {formatBytes(f.sizeBytes)} · {f.storageAccountName}
-                          </div>
-                        </td>
-                        <td className="hidden md:table-cell p-3 text-slate-500">{formatBytes(f.sizeBytes)}</td>
-                        <td className="hidden md:table-cell p-3 text-slate-500 text-xs">{f.storageAccountName}</td>
-                        <td className="p-3 text-right">
-                          <div className="inline-flex flex-wrap justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void restore(f.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg border border-indigo-400/50 text-indigo-500 text-xs hover:bg-indigo-500/10"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" /> Try Restore
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPurgeTarget(f)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" /> Remove
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                  <tbody className="divide-y divide-zinc-200/70 dark:divide-white/5">
+                    {missingFiles.map((f) => {
+                      const isBusy = busyIds.has(f.id);
+                      return (
+                        <tr
+                          key={f.id}
+                          className="transition-colors hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]"
+                        >
+                          <td className="p-3 align-top md:align-middle">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.has(f.id)}
+                              onChange={() => toggleSelect(f.id)}
+                              aria-label={`Select ${f.name}`}
+                              className="mt-1 accent-indigo-600 cursor-pointer md:mt-0"
+                            />
+                          </td>
+                          <td className="min-w-0 p-3 font-medium text-zinc-900 dark:text-zinc-100">
+                            <div className="break-words">{f.name}</div>
+                            <div className="mt-0.5 text-xs font-normal text-zinc-500 dark:text-zinc-400 md:hidden">
+                              <span className="tabular-nums">{formatBytes(f.sizeBytes)}</span> ·{' '}
+                              {f.storageAccountName}
+                            </div>
+                          </td>
+                          <td className="hidden p-3 tabular-nums text-zinc-500 dark:text-zinc-400 md:table-cell">
+                            {formatBytes(f.sizeBytes)}
+                          </td>
+                          <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 md:table-cell">
+                            {f.storageAccountName}
+                          </td>
+                          <td className="p-3 text-right">
+                            <div className="inline-flex flex-wrap justify-end gap-1.5">
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                loading={isBusy}
+                                onClick={() => void restore(f)}
+                              >
+                                {!isBusy && <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                                Try Restore
+                              </Button>
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                disabled={isBusy}
+                                onClick={() => setPurgeTarget(f)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                Remove
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -271,8 +381,17 @@ export function RecycleBinPage() {
         onClose={() => setPurgeTarget(null)}
         onConfirm={async () => {
           if (!purgeTarget) return;
-          await apiRequest(`/api/files/${purgeTarget.id}/permanent`, { method: 'DELETE' });
-          await load();
+          setError('');
+          try {
+            await apiRequest(`/api/files/${purgeTarget.id}/permanent`, { method: 'DELETE' });
+            toast.success(`Permanently deleted "${purgeTarget.name}".`);
+            await load({ showSkeleton: false });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'Permanent delete failed';
+            setError(message);
+            toast.error(message);
+            throw err;
+          }
         }}
       />
 

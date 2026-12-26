@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronRight,
   Copy,
   Download,
   Eye,
@@ -14,11 +15,23 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { FilePreviewModal } from '../components/FilePreviewModal';
 import { ConfirmModal, PromptModal } from '../components/Modal';
+import { Alert, Badge, Button, EmptyState, PageHeader, TableSkeleton } from '../components/ui';
+import { useToast } from '../context/ToastContext';
 import { useUploads } from '../context/UploadContext';
 import { apiRequest } from '../lib/api';
 import { formatBytes, formatRelativeTime } from '../lib/format';
+import { copyToClipboard } from '../lib/ui-helpers';
+
+type SharedTab = 'with_me' | 'links' | 'invited';
+type RowBusyAction = 'toggle' | 'regenerate' | 'revoke' | 'role' | 'leave';
+
+interface FolderCrumb {
+  id: string;
+  name: string;
+}
 
 interface ShareRow {
   id: string;
@@ -66,22 +79,58 @@ interface SharedBrowseData {
 }
 
 export function SharedPage() {
-  const [tab, setTab] = useState<'with_me' | 'links' | 'invited'>('with_me');
+  const [tab, setTab] = useState<SharedTab>('with_me');
+  const [loading, setLoading] = useState(true);
   const [shares, setShares] = useState<ShareRow[]>([]);
   const [sharedByMe, setSharedByMe] = useState<SharedByMeRow[]>([]);
   const [sharedWithMe, setSharedWithMe] = useState<SharedWithMeRow[]>([]);
   const [browsingFolderId, setBrowsingFolderId] = useState<string | null>(null);
+  const [folderTrail, setFolderTrail] = useState<FolderCrumb[]>([]);
+  const [browsingLoading, setBrowsingLoading] = useState(false);
   const [browseData, setBrowseData] = useState<SharedBrowseData | null>(null);
   const [newToken, setNewToken] = useState<{ id: string; token: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{ id: string; name: string; mimeType: string; allowDownload: boolean } | null>(null);
+  const [busyActions, setBusyActions] = useState<Record<string, RowBusyAction>>({});
+  const [preview, setPreview] = useState<{
+    id: string;
+    name: string;
+    mimeType: string;
+    allowDownload: boolean;
+  } | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [revokeShareTarget, setRevokeShareTarget] = useState<ShareRow | null>(null);
+  const [revokeInviteTarget, setRevokeInviteTarget] = useState<SharedByMeRow | null>(null);
+  const [leaveTarget, setLeaveTarget] = useState<SharedWithMeRow | null>(null);
   const [error, setError] = useState('');
-  const uploadInputRef = useRef<HTMLInputElement>(null);
-  const { enqueueFiles } = useUploads();
 
-  const load = useCallback(async () => {
+  const uploadInputRef = useRef<HTMLInputElement>(null);
+  const tabRefs = useRef<Record<SharedTab, HTMLButtonElement | null>>({
+    with_me: null,
+    links: null,
+    invited: null,
+  });
+  const folderReqIdRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const { enqueueFiles } = useUploads();
+  const { toast } = useToast();
+
+  const setRowBusy = useCallback((id: string, action: RowBusyAction | null) => {
+    setBusyActions((prev) => {
+      if (action === null) {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      }
+      return { ...prev, [id]: action };
+    });
+  }, []);
+
+  const load = useCallback(async (options?: { showSkeleton?: boolean }) => {
+    const showSkeleton = options?.showSkeleton ?? false;
+    if (showSkeleton) setLoading(true);
     setError('');
     try {
       const [sh, perms] = await Promise.all([
@@ -93,151 +142,386 @@ export function SharedPage() {
       setSharedWithMe(perms.sharedWithMe);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load sharing data');
+    } finally {
+      setLoading(false);
     }
   }, []);
 
-  const loadFolder = useCallback(async (folderId: string) => {
-    try {
-      const res = await apiRequest<SharedBrowseData>(
-        `/api/shared/browse?folderId=${encodeURIComponent(folderId)}`,
-      );
-      setBrowseData(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Cannot browse shared folder');
-    }
-  }, []);
+  const loadFolder = useCallback(
+    async (folderId: string, options?: { showSkeleton?: boolean }) => {
+      const showSkeleton = options?.showSkeleton ?? true;
+      const reqId = ++folderReqIdRef.current;
+      if (showSkeleton) {
+        setBrowsingLoading(true);
+        setBrowseData(null);
+      }
+      setError('');
+      try {
+        const res = await apiRequest<SharedBrowseData>(
+          `/api/shared/browse?folderId=${encodeURIComponent(folderId)}`,
+        );
+        if (folderReqIdRef.current !== reqId) return;
+        setBrowseData(res);
+      } catch (err) {
+        if (folderReqIdRef.current !== reqId) return;
+        const message = err instanceof Error ? err.message : 'Cannot browse shared folder';
+        setError(message);
+        toast.error(message);
+      } finally {
+        if (folderReqIdRef.current === reqId) {
+          setBrowsingLoading(false);
+        }
+      }
+    },
+    [toast],
+  );
 
   useEffect(() => {
-    void load();
+    void load({ showSkeleton: true });
   }, [load]);
 
   useEffect(() => {
-    if (browsingFolderId) void loadFolder(browsingFolderId);
-    else setBrowseData(null);
+    if (browsingFolderId) {
+      void loadFolder(browsingFolderId, { showSkeleton: true });
+    } else {
+      folderReqIdRef.current += 1;
+      setBrowsingLoading(false);
+      setBrowseData(null);
+    }
   }, [browsingFolderId, loadFolder]);
 
-  const regenerateShare = async (id: string) => {
-    const res = await apiRequest<{ token: string }>(`/api/shares/${id}/regenerate`, { method: 'POST' });
-    setNewToken({ id, token: res.token });
-    await load();
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const openRootSharedFolder = (item: SharedWithMeRow) => {
+    if (!item.folderId) return;
+    setFolderTrail([{ id: item.folderId, name: item.targetName }]);
+    setBrowsingFolderId(item.folderId);
   };
 
-  const toggleShareActive = async (s: ShareRow) => {
-    await apiRequest(`/api/shares/${s.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: !s.isActive }),
+  const openSubfolder = (sub: { id: string; name: string }) => {
+    setFolderTrail((prev) => {
+      const existingIdx = prev.findIndex((crumb) => crumb.id === sub.id);
+      if (existingIdx !== -1) {
+        return prev.slice(0, existingIdx + 1);
+      }
+      return [...prev, { id: sub.id, name: sub.name }];
     });
-    await load();
+    setBrowsingFolderId(sub.id);
   };
 
-  const revokeShare = async (id: string) => {
-    await apiRequest(`/api/shares/${id}`, { method: 'DELETE' });
-    await load();
+  const resetFolderBrowse = () => {
+    setFolderTrail([]);
+    setBrowsingFolderId(null);
   };
 
-  const revokePermission = async (id: string) => {
-    await apiRequest(`/api/permissions/${id}`, { method: 'DELETE' });
-    await load();
+  const jumpToCrumb = (index: number) => {
+    const target = folderTrail[index];
+    if (!target || target.id === browsingFolderId) return;
+    setFolderTrail((prev) => prev.slice(0, index + 1));
+    setBrowsingFolderId(target.id);
+  };
+
+  const handleCopyNewToken = async () => {
+    if (!newToken) return;
+    const url = `${window.location.origin}/s/${newToken.token}`;
+    const copied = await copyToClipboard(url);
+    if (copied) {
+      setCopiedId(newToken.id);
+      toast.success('Share link copied to clipboard.');
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
+    } else {
+      toast.error('Could not copy link. Please copy it manually.');
+    }
+  };
+
+  const regenerateShare = async (share: ShareRow) => {
+    setRowBusy(share.id, 'regenerate');
+    setError('');
+    try {
+      const res = await apiRequest<{ token: string }>(`/api/shares/${share.id}/regenerate`, {
+        method: 'POST',
+      });
+      setCopiedId((prev) => (prev === share.id ? null : prev));
+      setNewToken({ id: share.id, token: res.token });
+      toast.success(`New link generated for "${share.targetName}".`);
+      await load();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to regenerate share link';
+      setError(message);
+      toast.error(message);
+    } finally {
+      setRowBusy(share.id, null);
+    }
+  };
+
+  const toggleShareActive = async (share: ShareRow) => {
+    setRowBusy(share.id, 'toggle');
+    setError('');
+    const nextActive = !share.isActive;
+    try {
+      await apiRequest(`/api/shares/${share.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: nextActive }),
+      });
+      toast.success(
+        nextActive
+          ? `Resumed link for "${share.targetName}".`
+          : `Paused link for "${share.targetName}".`,
+      );
+      await load();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to update share link';
+      setError(message);
+      toast.error(message);
+    } finally {
+      setRowBusy(share.id, null);
+    }
+  };
+
+  const revokeShare = async (share: ShareRow) => {
+    setRowBusy(share.id, 'revoke');
+    setError('');
+    try {
+      await apiRequest(`/api/shares/${share.id}`, { method: 'DELETE' });
+      setNewToken((prev) => (prev?.id === share.id ? null : prev));
+      toast.success(`Revoked public link for "${share.targetName}".`);
+      await load();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to revoke share link';
+      setError(message);
+      toast.error(message);
+      throw err;
+    } finally {
+      setRowBusy(share.id, null);
+    }
+  };
+
+  const revokePermission = async (
+    id: string,
+    targetName: string,
+    kind: 'invite' | 'leave',
+  ) => {
+    setRowBusy(id, kind === 'leave' ? 'leave' : 'revoke');
+    setError('');
+    try {
+      await apiRequest(`/api/permissions/${id}`, { method: 'DELETE' });
+      toast.success(
+        kind === 'leave'
+          ? `Left "${targetName}".`
+          : `Revoked invitation for "${targetName}".`,
+      );
+      await load();
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : kind === 'leave'
+            ? 'Failed to leave shared item'
+            : 'Failed to revoke invitation';
+      setError(message);
+      toast.error(message);
+      throw err;
+    } finally {
+      setRowBusy(id, null);
+    }
   };
 
   const toggleRole = async (row: SharedByMeRow) => {
     const nextRole = row.role === 'viewer' ? 'editor' : 'viewer';
-    await apiRequest(`/api/permissions/${row.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ role: nextRole }),
-    });
-    await load();
+    setRowBusy(row.id, 'role');
+    setError('');
+    try {
+      await apiRequest(`/api/permissions/${row.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role: nextRole }),
+      });
+      toast.success(
+        `Changed ${row.granteeEmail} to ${nextRole === 'editor' ? 'Editor' : 'Viewer'}.`,
+      );
+      await load();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to update role';
+      setError(message);
+      toast.error(message);
+    } finally {
+      setRowBusy(row.id, null);
+    }
   };
+
+  const tabs: Array<{ key: SharedTab; label: string; count: number; Icon: LucideIcon }> = [
+    { key: 'with_me', label: 'Shared with Me', count: sharedWithMe.length, Icon: FolderOpen },
+    { key: 'links', label: 'Public Links', count: shares.length, Icon: Link2 },
+    { key: 'invited', label: 'Invited', count: sharedByMe.length, Icon: Users },
+  ];
+
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex = index;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (index + 1) % tabs.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = tabs.length - 1;
+    } else {
+      return;
+    }
+
+    event.preventDefault();
+    const nextTab = tabs[nextIndex].key;
+    setTab(nextTab);
+    tabRefs.current[nextTab]?.focus();
+  };
+
+  const visibleTrail: FolderCrumb[] =
+    folderTrail.length > 0
+      ? folderTrail
+      : browseData
+        ? [{ id: browseData.folder.id, name: browseData.folder.name }]
+        : [];
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-extrabold tracking-tight">Sharing & Collaboration</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            Manage public links, embeds, and files shared with teammates.
-          </p>
-        </div>
+      <PageHeader
+        title="Shared"
+        description="Manage public links, embeds, and files shared with teammates."
+      />
 
-        <div className="w-full sm:w-auto grid grid-cols-3 sm:flex gap-1 p-1 rounded-xl glass-panel text-[11px] sm:text-xs font-semibold">
-          <button
-            type="button"
-            onClick={() => setTab('with_me')}
-            className={`justify-center text-center leading-tight px-1.5 sm:px-3 py-2 rounded-lg flex items-center gap-1 sm:gap-1.5 ${
-              tab === 'with_me' ? 'bg-indigo-600 text-white' : 'text-slate-500'
-            }`}
-          >
-            <FolderOpen className="w-3.5 h-3.5 shrink-0 hidden sm:inline" /> Shared with Me ({sharedWithMe.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('links')}
-            className={`justify-center text-center leading-tight px-1.5 sm:px-3 py-2 rounded-lg flex items-center gap-1 sm:gap-1.5 ${
-              tab === 'links' ? 'bg-indigo-600 text-white' : 'text-slate-500'
-            }`}
-          >
-            <Link2 className="w-3.5 h-3.5 shrink-0 hidden sm:inline" /> Public Links ({shares.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('invited')}
-            className={`justify-center text-center leading-tight px-1.5 sm:px-3 py-2 rounded-lg flex items-center gap-1 sm:gap-1.5 ${
-              tab === 'invited' ? 'bg-indigo-600 text-white' : 'text-slate-500'
-            }`}
-          >
-            <Users className="w-3.5 h-3.5 shrink-0 hidden sm:inline" /> Invited ({sharedByMe.length})
-          </button>
-        </div>
+      <div
+        role="tablist"
+        aria-label="Sharing views"
+        className="surface-muted grid w-full grid-cols-3 gap-1 rounded-xl p-1 sm:inline-flex sm:w-auto"
+      >
+        {tabs.map(({ key, label, count, Icon }, idx) => {
+          const isSelected = tab === key;
+          return (
+            <button
+              key={key}
+              ref={(el) => {
+                tabRefs.current[key] = el;
+              }}
+              id={`shared-tab-${key}`}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              aria-controls={`shared-panel-${key}`}
+              tabIndex={isSelected ? 0 : -1}
+              onClick={() => setTab(key)}
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
+              className={`inline-flex min-h-[40px] sm:min-h-0 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-center text-[11px] font-semibold leading-tight transition-colors cursor-pointer sm:px-3.5 sm:text-xs ${
+                isSelected
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-zinc-100'
+              }`}
+            >
+              <Icon className="hidden h-3.5 w-3.5 shrink-0 sm:inline" aria-hidden="true" />
+              <span>
+                {label} <span className="tabular-nums">({count})</span>
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       {error && (
-        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-sm">
+        <Alert tone="error" onDismiss={() => setError('')}>
           {error}
-        </div>
+        </Alert>
       )}
 
       {newToken && (
-        <div className="p-4 rounded-2xl glass-panel border border-emerald-500/40 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="min-w-0">
-            <div className="font-bold text-emerald-500">New link generated — copy it now:</div>
-            <code className="font-mono break-all">{`${window.location.origin}/s/${newToken.token}`}</code>
+        <Alert
+          tone="success"
+          onDismiss={() => setNewToken(null)}
+          action={
+            <Button variant="secondary" size="sm" onClick={() => void handleCopyNewToken()}>
+              {copiedId === newToken.id ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {copiedId === newToken.id ? 'Copied' : 'Copy Link'}
+            </Button>
+          }
+        >
+          <div className="space-y-1 text-xs">
+            <div className="font-semibold">New link generated — copy it now:</div>
+            <code className="block break-all font-mono">
+              {`${window.location.origin}/s/${newToken.token}`}
+            </code>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              void navigator.clipboard.writeText(`${window.location.origin}/s/${newToken.token}`);
-              setCopiedId(newToken.id);
-              setTimeout(() => setCopiedId(null), 1500);
-            }}
-            className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold inline-flex items-center gap-1"
-          >
-            {copiedId === newToken.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            Copy Link
-          </button>
-        </div>
+        </Alert>
       )}
 
       {tab === 'with_me' && (
-        <div className="space-y-4">
-          {browseData ? (
-            <div className="glass-panel rounded-2xl p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-sm">
-                  <button
-                    type="button"
-                    onClick={() => setBrowsingFolderId(null)}
-                    className="font-bold text-indigo-500 hover:underline"
-                  >
-                    Shared with Me
-                  </button>
-                  <span>/</span>
-                  <span className="font-semibold">{browseData.folder.name}</span>
-                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-indigo-500/15 text-indigo-500 capitalize">
-                    {browseData.access.role}
-                  </span>
+        <div
+          role="tabpanel"
+          id="shared-panel-with_me"
+          aria-labelledby="shared-tab-with_me"
+          className="space-y-4"
+        >
+          {browsingFolderId ? (
+            <div className="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <nav aria-label="Shared folder path" className="min-w-0">
+                    <ol className="flex flex-wrap items-center gap-1 text-sm">
+                      <li>
+                        <button
+                          type="button"
+                          onClick={resetFolderBrowse}
+                          className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                        >
+                          Shared with Me
+                        </button>
+                      </li>
+                      {visibleTrail.map((crumb, idx) => {
+                        const isLast = idx === visibleTrail.length - 1;
+                        return (
+                          <li key={crumb.id} className="inline-flex min-w-0 items-center gap-1">
+                            <ChevronRight
+                              className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500"
+                              aria-hidden="true"
+                            />
+                            {isLast ? (
+                              <span
+                                aria-current="page"
+                                className="max-w-[200px] truncate font-semibold text-zinc-900 dark:text-zinc-100 sm:max-w-xs"
+                              >
+                                {crumb.name}
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => jumpToCrumb(idx)}
+                                className="max-w-[160px] truncate font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                              >
+                                {crumb.name}
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </nav>
+                  {browseData && (
+                    <Badge tone="indigo" className="capitalize">
+                      {browseData.access.role}
+                    </Badge>
+                  )}
                 </div>
 
-                {browseData.access.role === 'editor' && (
+                {browseData?.access.role === 'editor' && (
                   <div>
                     <input
                       ref={uploadInputRef}
@@ -248,170 +532,249 @@ export function SharedPage() {
                         if (e.target.files?.length) {
                           enqueueFiles(e.target.files, {
                             folderId: browseData.folder.id,
-                            onDone: () => void loadFolder(browseData.folder.id),
+                            onDone: () =>
+                              void loadFolder(browseData.folder.id, { showSkeleton: false }),
                           });
                           e.target.value = '';
                         }
                       }}
                     />
-                    <button
-                      type="button"
+                    <Button
+                      variant="primary"
+                      size="sm"
                       onClick={() => uploadInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 text-white text-xs font-semibold"
                     >
-                      <Upload className="w-3.5 h-3.5" /> Upload to Shared Folder
-                    </button>
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      Upload to Shared Folder
+                    </Button>
                   </div>
                 )}
               </div>
 
-              <div className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
-                {browseData.folders.map((sub) => (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => setBrowsingFolderId(sub.id)}
-                    className="w-full py-2.5 flex items-center gap-2.5 text-sm font-medium hover:text-indigo-500 text-left"
-                  >
-                    <Folder className="w-4 h-4 text-indigo-500" />
-                    <span>{sub.name}</span>
-                  </button>
-                ))}
-                {browseData.files.map((f) => (
-                  <div key={f.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-sm">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <FileIcon className="w-4 h-4 text-slate-400 shrink-0" />
-                      <span className="truncate font-medium">{f.name}</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-3 shrink-0 text-xs pl-6 sm:pl-0">
-                      <span className="text-slate-500">{formatBytes(f.sizeBytes)}</span>
-                      <button
-                        type="button"
+              {browsingLoading ? (
+                <TableSkeleton rows={4} cols={3} />
+              ) : !browseData ? (
+                <EmptyState
+                  icon={FolderOpen}
+                  title="Unable to load folder"
+                  description="Return to Shared with Me or try loading this folder again."
+                  action={
+                    <>
+                      <Button variant="secondary" size="sm" onClick={resetFolderBrowse}>
+                        Back to Shared with Me
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
                         onClick={() =>
-                          setPreview({
-                            id: f.id,
-                            name: f.name,
-                            mimeType: f.mimeType,
-                            allowDownload: browseData.access.allowDownload,
-                          })
+                          void loadFolder(browsingFolderId, { showSkeleton: true })
                         }
-                        className="text-indigo-500 hover:underline inline-flex items-center gap-1"
                       >
-                        <Eye className="w-3.5 h-3.5" /> View
-                      </button>
-                      {browseData.access.allowDownload && (
-                        <a
-                          href={`/api/files/${f.id}/content?download=1`}
-                          className="text-cyan-500 hover:underline inline-flex items-center gap-1"
+                        Retry
+                      </Button>
+                    </>
+                  }
+                />
+              ) : !browseData.folders.length && !browseData.files.length ? (
+                <EmptyState
+                  icon={FolderOpen}
+                  title="Empty shared folder"
+                  description={
+                    browseData.access.role === 'editor'
+                      ? 'Upload files to start collaborating in this folder.'
+                      : 'No files or subfolders have been added yet.'
+                  }
+                />
+              ) : (
+                <div className="divide-y divide-zinc-200/70 dark:divide-white/5">
+                  {browseData.folders.map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => openSubfolder(sub)}
+                      className="flex w-full items-center gap-2.5 py-2.5 text-left text-sm font-medium text-zinc-900 transition-colors hover:text-indigo-600 dark:text-zinc-100 dark:hover:text-indigo-400 cursor-pointer"
+                    >
+                      <Folder
+                        className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{sub.name}</span>
+                    </button>
+                  ))}
+                  {browseData.files.map((f) => (
+                    <div
+                      key={f.id}
+                      className="flex flex-col justify-between gap-2 py-2.5 text-sm sm:flex-row sm:items-center"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <FileIcon
+                          className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate font-medium text-zinc-900 dark:text-zinc-100">
+                          {f.name}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-2 pl-6 text-xs sm:pl-0">
+                        <span className="tabular-nums text-zinc-500 dark:text-zinc-400">
+                          {formatBytes(f.sizeBytes)}
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            setPreview({
+                              id: f.id,
+                              name: f.name,
+                              mimeType: f.mimeType,
+                              allowDownload: browseData.access.allowDownload,
+                            })
+                          }
                         >
-                          <Download className="w-3.5 h-3.5" /> Download
-                        </a>
-                      )}
-                      {browseData.access.role === 'editor' && (
-                        <button
-                          type="button"
-                          onClick={() => setRenameTarget({ id: f.id, name: f.name })}
-                          className="text-slate-500 hover:text-indigo-500"
-                          title="Rename"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {browseData.access.allowDelete && (
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget({ id: f.id, name: f.name })}
-                          className="text-slate-500 hover:text-rose-500"
-                          title="Delete"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                          View
+                        </Button>
+                        {browseData.access.allowDownload && (
+                          <a
+                            href={`/api/files/${f.id}/content?download=1`}
+                            className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold text-cyan-700 transition-colors hover:bg-zinc-100 hover:text-cyan-800 dark:text-cyan-400 dark:hover:bg-white/10 dark:hover:text-cyan-300"
+                          >
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            Download
+                          </a>
+                        )}
+                        {browseData.access.role === 'editor' && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Rename ${f.name}`}
+                            title={`Rename ${f.name}`}
+                            onClick={() => setRenameTarget({ id: f.id, name: f.name })}
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          </Button>
+                        )}
+                        {browseData.access.allowDelete && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Delete ${f.name}`}
+                            title={`Delete ${f.name}`}
+                            onClick={() => setDeleteTarget({ id: f.id, name: f.name })}
+                            className="hover:bg-rose-500/10 hover:text-rose-600! dark:hover:text-rose-400!"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
-                {!browseData.folders.length && !browseData.files.length && (
-                  <p className="py-6 text-center text-sm text-slate-500">Empty shared folder.</p>
-                )}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
+          ) : loading ? (
+            <TableSkeleton rows={5} cols={4} />
           ) : sharedWithMe.length === 0 ? (
-            <div className="p-10 rounded-2xl glass-panel border-dashed text-center text-sm text-slate-500">
-              Nobody has shared files or folders with you yet.
-            </div>
+            <EmptyState
+              icon={FolderOpen}
+              title="Nothing shared with you yet"
+              description="Files and folders teammates share with your account will appear here."
+            />
           ) : (
-            <div className="rounded-2xl glass-panel overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
+            <div className="surface-card overflow-x-auto rounded-2xl">
+              <table className="w-full text-left text-sm">
+                <thead className="table-head">
                   <tr>
                     <th className="p-3">Item</th>
-                    <th className="hidden md:table-cell p-3">Owner</th>
-                    <th className="hidden md:table-cell p-3">Role</th>
+                    <th className="hidden p-3 md:table-cell">Owner</th>
+                    <th className="hidden p-3 md:table-cell">Role</th>
                     <th className="p-3 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
-                  {sharedWithMe.map((item) => (
-                    <tr key={item.id}>
-                      <td className="p-3 font-medium min-w-0">
-                        {item.targetType === 'folder' && item.folderId ? (
-                          <button
-                            type="button"
-                            onClick={() => setBrowsingFolderId(item.folderId)}
-                            className="inline-flex items-center gap-2 text-indigo-500 hover:underline text-left max-w-full"
-                          >
-                            <Folder className="w-4 h-4 shrink-0" />{' '}
-                            <span className="truncate max-w-[160px] sm:max-w-xs">{item.targetName}</span>
-                          </button>
-                        ) : (
-                          <span className="inline-flex items-center gap-2 max-w-full">
-                            <FileIcon className="w-4 h-4 text-slate-400 shrink-0" />{' '}
-                            <span className="truncate max-w-[160px] sm:max-w-xs">{item.targetName}</span>
-                          </span>
-                        )}
-                        <div className="md:hidden text-xs text-slate-500 mt-0.5 truncate max-w-[200px]">
-                          {item.ownerEmail} · <span className="capitalize">{item.role}</span>
-                        </div>
-                      </td>
-                      <td className="hidden md:table-cell p-3 text-xs text-slate-500">{item.ownerEmail}</td>
-                      <td className="hidden md:table-cell p-3 text-xs capitalize">{item.role}</td>
-                      <td className="p-3 text-right text-xs">
-                        <div className="inline-flex flex-wrap justify-end gap-2.5">
-                          {item.fileId && (
+                <tbody className="divide-y divide-zinc-200/70 dark:divide-white/5">
+                  {sharedWithMe.map((item) => {
+                    const rowBusy = busyActions[item.id];
+                    return (
+                      <tr
+                        key={item.id}
+                        className="transition-colors hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]"
+                      >
+                        <td className="min-w-0 p-3 font-medium">
+                          {item.targetType === 'folder' && item.folderId ? (
                             <button
                               type="button"
-                              onClick={() =>
-                                setPreview({
-                                  id: item.fileId!,
-                                  name: item.targetName,
-                                  mimeType: item.fileMimeType || 'application/octet-stream',
-                                  allowDownload: item.allowDownload,
-                                })
-                              }
-                              className="text-indigo-500 hover:underline"
+                              onClick={() => openRootSharedFolder(item)}
+                              className="inline-flex max-w-full items-center gap-2 text-left text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
                             >
-                              View
+                              <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
+                              <span className="max-w-[160px] truncate sm:max-w-xs">
+                                {item.targetName}
+                              </span>
                             </button>
+                          ) : (
+                            <span className="inline-flex max-w-full items-center gap-2 text-zinc-900 dark:text-zinc-100">
+                              <FileIcon
+                                className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500"
+                                aria-hidden="true"
+                              />
+                              <span className="max-w-[160px] truncate sm:max-w-xs">
+                                {item.targetName}
+                              </span>
+                            </span>
                           )}
-                          {item.fileId && item.allowDownload && (
-                            <a
-                              href={`/api/files/${item.fileId}/content?download=1`}
-                              className="text-cyan-500 hover:underline"
+                          <div className="mt-0.5 max-w-[220px] truncate text-xs font-normal text-zinc-500 dark:text-zinc-400 md:hidden">
+                            {item.ownerEmail} · <span className="capitalize">{item.role}</span>
+                          </div>
+                        </td>
+                        <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 md:table-cell">
+                          {item.ownerEmail}
+                        </td>
+                        <td className="hidden p-3 md:table-cell">
+                          <Badge tone={item.role === 'editor' ? 'indigo' : 'neutral'} className="capitalize">
+                            {item.role}
+                          </Badge>
+                        </td>
+                        <td className="p-3 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {item.fileId && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={Boolean(rowBusy)}
+                                onClick={() =>
+                                  setPreview({
+                                    id: item.fileId!,
+                                    name: item.targetName,
+                                    mimeType: item.fileMimeType || 'application/octet-stream',
+                                    allowDownload: item.allowDownload,
+                                  })
+                                }
+                              >
+                                View
+                              </Button>
+                            )}
+                            {item.fileId && item.allowDownload && (
+                              <a
+                                href={`/api/files/${item.fileId}/content?download=1`}
+                                className="inline-flex min-h-[40px] sm:min-h-0 sm:h-8 items-center rounded-lg px-2.5 text-xs font-semibold text-cyan-700 transition-colors hover:bg-zinc-100 hover:text-cyan-800 dark:text-cyan-400 dark:hover:bg-white/10 dark:hover:text-cyan-300"
+                              >
+                                Download
+                              </a>
+                            )}
+                            <Button
+                              variant="outline-danger"
+                              size="sm"
+                              loading={rowBusy === 'leave'}
+                              disabled={Boolean(rowBusy)}
+                              onClick={() => setLeaveTarget(item)}
                             >
-                              Download
-                            </a>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => void revokePermission(item.id)}
-                            className="text-rose-500 hover:underline"
-                          >
-                            Leave
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                              Leave
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -420,139 +783,190 @@ export function SharedPage() {
       )}
 
       {tab === 'links' && (
-        <div className="rounded-2xl glass-panel overflow-x-auto">
-          {shares.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              No public share links yet. Share any file or folder from My Files.
-            </div>
+        <div
+          role="tabpanel"
+          id="shared-panel-links"
+          aria-labelledby="shared-tab-links"
+        >
+          {loading ? (
+            <TableSkeleton rows={5} cols={5} />
+          ) : shares.length === 0 ? (
+            <EmptyState
+              icon={Link2}
+              title="No public share links yet"
+              description="Share any file or folder from My Files to generate a public link or embed."
+            />
           ) : (
-            <table className="w-full text-sm text-left">
-              <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
-                <tr>
-                  <th className="p-3">Target</th>
-                  <th className="hidden md:table-cell p-3">Token Prefix</th>
-                  <th className="hidden md:table-cell p-3">Security</th>
-                  <th className="hidden sm:table-cell p-3">Status</th>
-                  <th className="p-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
-                {shares.map((s) => (
-                  <tr key={s.id}>
-                    <td className="p-3 font-medium min-w-0">
-                      <div className="break-words">
-                        {s.targetName}{' '}
-                        <span className="text-xs text-slate-400">({s.targetType})</span>
-                      </div>
-                      <div className="md:hidden text-xs text-slate-500 mt-0.5">
-                        <span className="font-mono">{s.tokenPrefix}...</span> ·{' '}
-                        {s.hasPassword ? 'Password' : 'Open'} ·{' '}
-                        {s.allowDownload ? 'Downloadable' : 'View only'}
-                        <span className="sm:hidden"> · {s.isActive ? 'Active' : 'Paused'}</span>
-                      </div>
-                    </td>
-                    <td className="hidden md:table-cell p-3 font-mono text-xs">{s.tokenPrefix}...</td>
-                    <td className="hidden md:table-cell p-3 text-xs text-slate-500">
-                      {s.hasPassword ? 'Password' : 'Open'} ·{' '}
-                      {s.allowDownload ? 'Downloadable' : 'View only'}
-                      {s.expiresAt ? ` · Expires ${formatRelativeTime(s.expiresAt)}` : ''}
-                    </td>
-                    <td className="hidden sm:table-cell p-3 text-xs">
-                      <span
-                        className={`px-2 py-0.5 rounded-full ${
-                          s.isActive
-                            ? 'bg-emerald-500/15 text-emerald-500'
-                            : 'bg-slate-500/15 text-slate-400'
-                        }`}
-                      >
-                        {s.isActive ? 'Active' : 'Paused'}
-                      </span>
-                    </td>
-                    <td className="p-3 text-right text-xs">
-                      <div className="inline-flex flex-wrap justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void toggleShareActive(s)}
-                          className="text-slate-500 hover:underline"
-                        >
-                          {s.isActive ? 'Pause' : 'Resume'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void regenerateShare(s.id)}
-                          className="text-indigo-500 hover:underline inline-flex items-center gap-1"
-                        >
-                          <RefreshCw className="w-3 h-3" /> Regenerate
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void revokeShare(s.id)}
-                          className="text-rose-500 hover:underline"
-                        >
-                          Revoke
-                        </button>
-                      </div>
-                    </td>
+            <div className="surface-card overflow-x-auto rounded-2xl">
+              <table className="w-full text-left text-sm">
+                <thead className="table-head">
+                  <tr>
+                    <th className="p-3">Target</th>
+                    <th className="hidden p-3 md:table-cell">Token Prefix</th>
+                    <th className="hidden p-3 md:table-cell">Security</th>
+                    <th className="hidden p-3 sm:table-cell">Status</th>
+                    <th className="p-3 text-right">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-zinc-200/70 dark:divide-white/5">
+                  {shares.map((s) => {
+                    const rowBusy = busyActions[s.id];
+                    return (
+                      <tr
+                        key={s.id}
+                        className="transition-colors hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]"
+                      >
+                        <td className="min-w-0 p-3 font-medium">
+                          <div className="break-words text-zinc-900 dark:text-zinc-100">
+                            {s.targetName}{' '}
+                            <span className="text-xs font-normal text-zinc-500 dark:text-zinc-400">
+                              ({s.targetType})
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-xs font-normal text-zinc-500 dark:text-zinc-400 md:hidden">
+                            <span className="font-mono">{s.tokenPrefix}...</span> ·{' '}
+                            {s.hasPassword ? 'Password' : 'Open'} ·{' '}
+                            {s.allowDownload ? 'Downloadable' : 'View only'}
+                            <span className="sm:hidden"> · {s.isActive ? 'Active' : 'Paused'}</span>
+                          </div>
+                        </td>
+                        <td className="hidden p-3 font-mono text-xs text-zinc-600 dark:text-zinc-300 md:table-cell">
+                          {s.tokenPrefix}...
+                        </td>
+                        <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 md:table-cell">
+                          {s.hasPassword ? 'Password' : 'Open'} ·{' '}
+                          {s.allowDownload ? 'Downloadable' : 'View only'}
+                          {s.expiresAt ? ` · Expires ${formatRelativeTime(s.expiresAt)}` : ''}
+                        </td>
+                        <td className="hidden p-3 sm:table-cell">
+                          <Badge tone={s.isActive ? 'success' : 'neutral'} dot>
+                            {s.isActive ? 'Active' : 'Paused'}
+                          </Badge>
+                        </td>
+                        <td className="p-3 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={rowBusy === 'toggle'}
+                              disabled={Boolean(rowBusy)}
+                              onClick={() => void toggleShareActive(s)}
+                            >
+                              {s.isActive ? 'Pause' : 'Resume'}
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={rowBusy === 'regenerate'}
+                              disabled={Boolean(rowBusy)}
+                              onClick={() => void regenerateShare(s)}
+                            >
+                              {rowBusy !== 'regenerate' && (
+                                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              Regenerate
+                            </Button>
+                            <Button
+                              variant="outline-danger"
+                              size="sm"
+                              loading={rowBusy === 'revoke'}
+                              disabled={Boolean(rowBusy)}
+                              onClick={() => setRevokeShareTarget(s)}
+                            >
+                              Revoke
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       )}
 
       {tab === 'invited' && (
-        <div className="rounded-2xl glass-panel overflow-x-auto">
-          {sharedByMe.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              No private user invitations sent yet.
-            </div>
+        <div
+          role="tabpanel"
+          id="shared-panel-invited"
+          aria-labelledby="shared-tab-invited"
+        >
+          {loading ? (
+            <TableSkeleton rows={5} cols={4} />
+          ) : sharedByMe.length === 0 ? (
+            <EmptyState
+              icon={Users}
+              title="No invitations sent yet"
+              description="Invite teammates from a file or folder's Share dialog to collaborate directly."
+            />
           ) : (
-            <table className="w-full text-sm text-left">
-              <thead className="bg-slate-500/10 text-xs uppercase text-slate-500">
-                <tr>
-                  <th className="p-3">Item</th>
-                  <th className="hidden md:table-cell p-3">User</th>
-                  <th className="hidden md:table-cell p-3">Role</th>
-                  <th className="p-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200/50 dark:divide-slate-800/70">
-                {sharedByMe.map((row) => (
-                  <tr key={row.id}>
-                    <td className="p-3 font-medium min-w-0">
-                      <div className="break-words">
-                        {row.targetName}{' '}
-                        <span className="text-xs text-slate-400">({row.targetType})</span>
-                      </div>
-                      <div className="md:hidden text-xs text-slate-500 mt-0.5 truncate max-w-[200px]">
-                        {row.granteeEmail} · <span className="capitalize">{row.role}</span>
-                      </div>
-                    </td>
-                    <td className="hidden md:table-cell p-3 text-xs text-slate-500">{row.granteeEmail}</td>
-                    <td className="hidden md:table-cell p-3 text-xs capitalize">{row.role}</td>
-                    <td className="p-3 text-right text-xs">
-                      <div className="inline-flex flex-wrap justify-end gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => void toggleRole(row)}
-                          className="text-indigo-500 hover:underline"
-                        >
-                          Switch to {row.role === 'viewer' ? 'Editor' : 'Viewer'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void revokePermission(row.id)}
-                          className="text-rose-500 hover:underline"
-                        >
-                          Revoke
-                        </button>
-                      </div>
-                    </td>
+            <div className="surface-card overflow-x-auto rounded-2xl">
+              <table className="w-full text-left text-sm">
+                <thead className="table-head">
+                  <tr>
+                    <th className="p-3">Item</th>
+                    <th className="hidden p-3 md:table-cell">User</th>
+                    <th className="hidden p-3 md:table-cell">Role</th>
+                    <th className="p-3 text-right">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-zinc-200/70 dark:divide-white/5">
+                  {sharedByMe.map((row) => {
+                    const rowBusy = busyActions[row.id];
+                    return (
+                      <tr
+                        key={row.id}
+                        className="transition-colors hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]"
+                      >
+                        <td className="min-w-0 p-3 font-medium">
+                          <div className="break-words text-zinc-900 dark:text-zinc-100">
+                            {row.targetName}{' '}
+                            <span className="text-xs font-normal text-zinc-500 dark:text-zinc-400">
+                              ({row.targetType})
+                            </span>
+                          </div>
+                          <div className="mt-0.5 max-w-[220px] truncate text-xs font-normal text-zinc-500 dark:text-zinc-400 md:hidden">
+                            {row.granteeEmail} · <span className="capitalize">{row.role}</span>
+                          </div>
+                        </td>
+                        <td className="hidden p-3 text-xs text-zinc-500 dark:text-zinc-400 md:table-cell">
+                          {row.granteeEmail}
+                        </td>
+                        <td className="hidden p-3 md:table-cell">
+                          <Badge tone={row.role === 'editor' ? 'indigo' : 'neutral'} className="capitalize">
+                            {row.role}
+                          </Badge>
+                        </td>
+                        <td className="p-3 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={rowBusy === 'role'}
+                              disabled={Boolean(rowBusy)}
+                              onClick={() => void toggleRole(row)}
+                            >
+                              Switch to {row.role === 'viewer' ? 'Editor' : 'Viewer'}
+                            </Button>
+                            <Button
+                              variant="outline-danger"
+                              size="sm"
+                              loading={rowBusy === 'revoke'}
+                              disabled={Boolean(rowBusy)}
+                              onClick={() => setRevokeInviteTarget(row)}
+                            >
+                              Revoke
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       )}
@@ -573,11 +987,20 @@ export function SharedPage() {
         onClose={() => setRenameTarget(null)}
         onSubmit={async (name) => {
           if (!renameTarget) return;
-          await apiRequest(`/api/files/${renameTarget.id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ name }),
-          });
-          if (browsingFolderId) await loadFolder(browsingFolderId);
+          try {
+            await apiRequest(`/api/files/${renameTarget.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ name }),
+            });
+            toast.success(`Renamed to "${name}".`);
+            if (browsingFolderId) {
+              await loadFolder(browsingFolderId, { showSkeleton: false });
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'Failed to rename file';
+            toast.error(message);
+            throw err;
+          }
         }}
       />
 
@@ -590,8 +1013,60 @@ export function SharedPage() {
         onClose={() => setDeleteTarget(null)}
         onConfirm={async () => {
           if (!deleteTarget) return;
-          await apiRequest(`/api/files/${deleteTarget.id}`, { method: 'DELETE' });
-          if (browsingFolderId) await loadFolder(browsingFolderId);
+          try {
+            await apiRequest(`/api/files/${deleteTarget.id}`, { method: 'DELETE' });
+            toast.success(`Moved "${deleteTarget.name}" to recycle bin.`);
+            if (browsingFolderId) {
+              await loadFolder(browsingFolderId, { showSkeleton: false });
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'Failed to move file to bin';
+            toast.error(message);
+            throw err;
+          }
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(revokeShareTarget)}
+        title="Revoke Public Link"
+        message={`Revoke the public link for "${revokeShareTarget?.targetName}"? Anyone using this link will immediately lose access.`}
+        confirmLabel="Revoke Link"
+        danger
+        onClose={() => setRevokeShareTarget(null)}
+        onConfirm={async () => {
+          if (!revokeShareTarget) return;
+          await revokeShare(revokeShareTarget);
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(revokeInviteTarget)}
+        title="Revoke Invitation"
+        message={`Revoke ${revokeInviteTarget?.granteeEmail}'s access to "${revokeInviteTarget?.targetName}"?`}
+        confirmLabel="Revoke Invite"
+        danger
+        onClose={() => setRevokeInviteTarget(null)}
+        onConfirm={async () => {
+          if (!revokeInviteTarget) return;
+          await revokePermission(
+            revokeInviteTarget.id,
+            revokeInviteTarget.targetName,
+            'invite',
+          );
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(leaveTarget)}
+        title="Leave Shared Item"
+        message={`Remove "${leaveTarget?.targetName}" from your shared items? You will lose access until invited again.`}
+        confirmLabel="Leave"
+        danger
+        onClose={() => setLeaveTarget(null)}
+        onConfirm={async () => {
+          if (!leaveTarget) return;
+          await revokePermission(leaveTarget.id, leaveTarget.targetName, 'leave');
         }}
       />
     </div>
