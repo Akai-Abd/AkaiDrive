@@ -222,8 +222,8 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
                   </label>
                   <input
                     type="password"
-                    minLength={4}
-                    placeholder="Min 4 characters"
+                    minLength={8}
+                    placeholder="Min 8 characters"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm"

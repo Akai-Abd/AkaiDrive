@@ -248,11 +248,34 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
     (localId: string) => {
       const target = tasks.find((t) => t.localId === localId);
       if (!target) return;
-      const nextKey = target.uploadId ? crypto.randomUUID() : target.idempotencyKey;
-      const nextTask = { ...target, idempotencyKey: nextKey, status: 'queued' as const, error: undefined };
-      updateTask(localId, { idempotencyKey: nextKey, status: 'queued', error: undefined });
-      pendingQueueRef.current.push(nextTask);
-      pumpQueue();
+      cancelledRef.current.delete(localId);
+      const previousUploadId = target.uploadId;
+      const nextKey = previousUploadId ? crypto.randomUUID() : target.idempotencyKey;
+      const nextTask = {
+        ...target,
+        uploadId: undefined,
+        idempotencyKey: nextKey,
+        status: 'queued' as const,
+        error: undefined,
+      };
+      updateTask(localId, {
+        uploadId: undefined,
+        idempotencyKey: nextKey,
+        status: 'queued',
+        error: undefined,
+      });
+      if (previousUploadId) {
+        void apiRequest(`/api/uploads/${previousUploadId}/cancel`, { method: 'POST' })
+          .catch(() => undefined)
+          .finally(() => {
+            if (cancelledRef.current.has(localId)) return;
+            pendingQueueRef.current.push(nextTask);
+            pumpQueue();
+          });
+      } else {
+        pendingQueueRef.current.push(nextTask);
+        pumpQueue();
+      }
     },
     [tasks, pumpQueue, updateTask],
   );

@@ -1,9 +1,9 @@
 import type { MiddlewareHandler } from 'hono';
-import { scheduleBackground } from '../config/env.js';
 import { getClientIp, type HonoAppEnv } from '../types/hono.js';
 
 /**
  * Lightweight per-colo rate limit backed by Cloudflare Cache API (fails open in Node/Vitest tests).
+ * shortcut: Cache API is per-PoP and non-atomic under bursts; use a Workers Rate Limiting binding or Durable Object for strict global enforcement.
  */
 export function rateLimit(options: {
   bucket: string;
@@ -37,13 +37,11 @@ export function rateLimit(options: {
         );
       }
 
-      scheduleBackground(
-        cache.put(
-          cacheKey,
-          new Response(String(count + 1), {
-            headers: { 'Cache-Control': `public, max-age=${options.windowSeconds}` },
-          }),
-        ),
+      await cache.put(
+        cacheKey,
+        new Response(String(count + 1), {
+          headers: { 'Cache-Control': `public, max-age=${options.windowSeconds}` },
+        }),
       );
     } catch {
       // Fail open if Cache API is unavailable

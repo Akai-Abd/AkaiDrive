@@ -176,6 +176,34 @@ describe('Upload idempotency and reconciliation', () => {
     expect(mockState.adapter.initUpload).not.toHaveBeenCalled();
   });
 
+  it('should reject duplicate idempotency key while first init is still preparing', async () => {
+    mockState.dedupResult = {
+      upload: {
+        id: 'up-preparing',
+        userId: 'user-1',
+        storageAccountId: 'acc-1',
+        providerUploadId: null,
+        status: 'preparing',
+      },
+      account: { id: 'acc-1', provider: 'google_drive' },
+      deduplicated: true,
+    };
+
+    await expect(
+      initiateUpload({
+        userId: 'user-1',
+        folderId: null,
+        fileName: 'doc.pdf',
+        mimeType: 'application/pdf',
+        expectedSizeBytes: 1234,
+        routingPolicy: 'most_available',
+        minFreeReserveBytes: 0,
+        idempotencyKey: 'idem-prep',
+      }),
+    ).rejects.toThrow(/already in progress/i);
+    expect(mockState.adapter.initUpload).not.toHaveBeenCalled();
+  });
+
   it('should finalize a processing upload found on Drive during reconciliation', async () => {
     mockState.staleUploads = [
       {
@@ -239,5 +267,36 @@ describe('Upload idempotency and reconciliation', () => {
       reservedBytes: 0,
       errorCode: 'EXPIRED',
     });
+  });
+
+  it('should fail an expired upload when its account token is permanently expired during reconciliation', async () => {
+    mockState.staleUploads = [
+      {
+        id: 'up-auth-exp',
+        userId: 'user-1',
+        folderId: null,
+        storageAccountId: 'acc-1',
+        fileName: 'stuck.bin',
+        mimeType: 'application/octet-stream',
+        expectedSizeBytes: 500,
+        uploadedBytes: 100,
+        reservedBytes: 500,
+        providerUploadId: 'https://drive.example/session-exp',
+        providerKey: null,
+        status: 'uploading',
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    ];
+    const authErr = new Error('Token revoked') as Error & { isAuthExpired?: boolean };
+    authErr.isAuthExpired = true;
+    mockState.adapter.findUploadFile.mockRejectedValue(authErr);
+
+    const count = await reconcileStaleUploads(0);
+    expect(count).toBe(1);
+    expect(
+      mockState.uploadUpdates.some(
+        (u) => u.status === 'failed' && u.reservedBytes === 0 && u.errorCode === 'PROVIDER_UNAVAILABLE',
+      ),
+    ).toBe(true);
   });
 });

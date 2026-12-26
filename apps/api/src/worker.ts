@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, lt } from 'drizzle-orm';
+import { and, eq, isNotNull, lt, ne } from 'drizzle-orm';
 import { buildApp } from './app.js';
 import { runWithEnv } from './config/env.js';
 import { getDb, runWithDb } from './db/index.js';
@@ -26,10 +26,25 @@ async function purgeExpiredRecycleBin(): Promise<void> {
       .where(eq(storageAccounts.id, file.storageAccountId))
       .limit(1);
     let remoteDeleted = true;
+    let sharedElsewhere = false;
     if (account && account.status !== 'disconnected') {
       try {
-        const adapter = await createProviderAdapter(account);
-        await adapter.delete(file.providerFileId);
+        const otherRefs = await db
+          .select({ id: files.id })
+          .from(files)
+          .where(
+            and(
+              eq(files.storageAccountId, file.storageAccountId),
+              eq(files.providerFileId, file.providerFileId),
+              ne(files.id, file.id),
+            ),
+          )
+          .limit(1);
+        sharedElsewhere = otherRefs.length > 0;
+        if (!sharedElsewhere) {
+          const adapter = await createProviderAdapter(account);
+          await adapter.delete(file.providerFileId);
+        }
       } catch (err) {
         remoteDeleted = false;
         console.error(
@@ -40,7 +55,9 @@ async function purgeExpiredRecycleBin(): Promise<void> {
     }
     if (remoteDeleted) {
       await db.delete(files).where(eq(files.id, file.id));
-      await refundAccountQuotas(db, [file]);
+      if (!sharedElsewhere) {
+        await refundAccountQuotas(db, [file]);
+      }
     }
   }
 

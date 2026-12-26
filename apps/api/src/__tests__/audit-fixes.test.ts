@@ -14,6 +14,7 @@ const testState = vi.hoisted(() => ({
     download: vi.fn(),
     delete: vi.fn(),
     rename: vi.fn(),
+    copy: vi.fn(),
     getMetadata: vi.fn(),
     getQuota: vi.fn(),
     listChanges: vi.fn(),
@@ -109,7 +110,7 @@ import { buildApp } from '../app.js';
 import { files, storageAccounts } from '../db/schema.js';
 import { checkCsrfOrigin } from '../middleware/auth.js';
 import { reserveDestinationAndCreateUpload } from '../services/routing.js';
-import { syncStorageAccount } from '../services/sync.js';
+import { syncStorageAccount, resolveConflict } from '../services/sync.js';
 import { refundAccountQuotas } from '../services/uploads.js';
 import type { AppContext } from '../types/hono.js';
 
@@ -442,5 +443,181 @@ describe('Audit fixes verification', () => {
     expect(testState.updates.length).toBeGreaterThan(0);
     expect(files).toBeDefined();
     expect(storageAccounts).toBeDefined();
+  });
+
+  it('should copy the remote file on Drive when resolving a conflict with save_both', async () => {
+    const fileId = '33333333-3333-4333-8333-333333333333';
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const accountId = '44444444-4444-4444-8444-444444444444';
+
+    testState.adapter.copy.mockResolvedValue({
+      providerFileId: 'drive-copy-id',
+      name: 'notes (provider copy).txt',
+      mimeType: 'text/plain',
+      sizeBytes: 120,
+      checksum: 'md5-copy',
+      modifiedAt: new Date(),
+    });
+
+    testState.selectQueue = [
+      [
+        {
+          id: fileId,
+          userId,
+          folderId: null,
+          storageAccountId: accountId,
+          providerFileId: 'drive-orig-id',
+          name: 'notes.txt',
+          mimeType: 'text/plain',
+          extension: 'txt',
+          sizeBytes: 100,
+          checksum: 'md5-orig',
+          status: 'conflict',
+          conflictDataJson: {
+            providerName: 'notes.txt',
+            providerSizeBytes: 120,
+            providerChecksum: 'md5-copy',
+          },
+        },
+      ],
+      [{ id: accountId, provider: 'google_drive', status: 'connected' }],
+    ];
+
+    await resolveConflict(fileId, userId, 'save_both');
+    expect(testState.adapter.copy).toHaveBeenCalledWith('drive-orig-id', 'notes (provider copy).txt');
+    expect(testState.inserts).toHaveLength(1);
+    expect(testState.inserts[0].providerFileId).toBe('drive-copy-id');
+  });
+
+  it('should block moving a file to a folder owned by a different user or null by non-owner', async () => {
+    const app = buildApp();
+    const aliceId = '11111111-1111-4111-8111-111111111111';
+    const bobId = '22222222-2222-4222-8222-222222222222';
+    const fileId = '33333333-3333-4333-8333-333333333333';
+    const bobFolderId = '44444444-4444-4444-8444-444444444444';
+    const aliceFolderId = '55555555-5555-4555-8555-555555555555';
+
+    const bobSession = {
+      userId: bobId,
+      name: 'Bob',
+      email: 'bob@example.com',
+      role: 'user',
+      driveAccessStatus: 'approved',
+      driveAccessEmail: null,
+      driveAccessRequestedAt: null,
+      driveAccessReviewedAt: null,
+      routingPolicy: 'most_available',
+      minFreeReserveBytes: 0,
+      emailVerifiedAt: new Date(),
+    };
+
+    testState.selectQueue = [
+      [bobSession], // requireSession
+      [{ id: fileId, userId: aliceId, folderId: aliceFolderId, name: 'secret.txt', status: 'active' }], // getUserAccessForFile: file
+      [{ id: 'perm-1', fileId, folderId: null, granteeUserId: bobId, role: 'editor', allowDownload: true, allowDelete: false }], // direct editor perm
+      [{ id: bobFolderId, userId: bobId, parentId: null, deletedAt: null }], // getUserAccessForFolder: Bob's own folder
+    ];
+
+    const moveRes = await app.fetch(
+      new Request(`https://cloudex.eu.cc/api/files/${fileId}`, {
+        method: 'PATCH',
+        headers: {
+          cookie: 'akd_session=tok',
+          origin: 'https://cloudex.eu.cc',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ folderId: bobFolderId }),
+      }),
+    );
+    expect(moveRes.status).toBe(403);
+
+    testState.selectQueue = [
+      [bobSession],
+      [{ id: fileId, userId: aliceId, folderId: aliceFolderId, name: 'secret.txt', status: 'active' }],
+      [{ id: 'perm-1', fileId, folderId: null, granteeUserId: bobId, role: 'editor', allowDownload: true, allowDelete: false }],
+    ];
+
+    const rootRes = await app.fetch(
+      new Request(`https://cloudex.eu.cc/api/files/${fileId}`, {
+        method: 'PATCH',
+        headers: {
+          cookie: 'akd_session=tok',
+          origin: 'https://cloudex.eu.cc',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ folderId: null }),
+      }),
+    );
+    expect(rootRes.status).toBe(403);
+  });
+
+  it('should reject moving a folder into a missing or unowned parentId', async () => {
+    const app = buildApp();
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const folderId = '22222222-2222-4222-8222-222222222222';
+    const foreignParentId = '99999999-9999-4999-8999-999999999999';
+
+    testState.selectQueue = [
+      [
+        {
+          userId,
+          name: 'Owner',
+          email: 'owner@example.com',
+          role: 'user',
+          driveAccessStatus: 'approved',
+          driveAccessEmail: null,
+          driveAccessRequestedAt: null,
+          driveAccessReviewedAt: null,
+          routingPolicy: 'most_available',
+          minFreeReserveBytes: 0,
+          emailVerifiedAt: new Date(),
+        },
+      ],
+      [{ id: folderId, userId, parentId: null, name: 'Mine', deletedAt: null }], // existing folder
+      [], // parent lookup misses
+    ];
+
+    const res = await app.fetch(
+      new Request(`https://cloudex.eu.cc/api/folders/${folderId}`, {
+        method: 'PATCH',
+        headers: {
+          cookie: 'akd_session=tok',
+          origin: 'https://cloudex.eu.cc',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ parentId: foreignParentId }),
+      }),
+    );
+    expect(res.status).toBe(404);
+  });
+
+  it('should reject starting a sync when account is already syncing or disconnected', async () => {
+    testState.selectQueue = [
+      [
+        {
+          id: 'acc-1',
+          userId: 'user-1',
+          provider: 'google_drive',
+          isEnabled: true,
+          status: 'syncing',
+          syncCursor: 'cursor-1',
+        },
+      ],
+    ];
+    await expect(syncStorageAccount('acc-1', 'user-1')).rejects.toThrow(/already in progress|disconnected/i);
+
+    testState.selectQueue = [
+      [
+        {
+          id: 'acc-1',
+          userId: 'user-1',
+          provider: 'google_drive',
+          isEnabled: false,
+          status: 'disconnected',
+          syncCursor: null,
+        },
+      ],
+    ];
+    await expect(syncStorageAccount('acc-1', 'user-1')).rejects.toThrow(/already in progress|disconnected/i);
   });
 });

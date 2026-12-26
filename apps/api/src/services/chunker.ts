@@ -1,4 +1,5 @@
-export const DEFAULT_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB (valid for both S3 >=5 MiB & Drive 256 KiB multiples)
+// 8 MiB chunks (256 KiB-aligned for Google Drive resumable uploads) keep server-side streaming well under Workers' 128 MB RAM cap.
+export const DEFAULT_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024;
 
 export interface ChunkHandlerContext {
   chunk: Uint8Array;

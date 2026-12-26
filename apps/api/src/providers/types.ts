@@ -86,6 +86,7 @@ export interface StorageProvider {
   delete(providerFileId: string): Promise<void>;
   setTrashed?(providerFileId: string, trashed: boolean): Promise<void>;
   rename(providerFileId: string, newName: string): Promise<void>;
+  copy?(providerFileId: string, newName: string): Promise<ProviderFileMetadata>;
   getMetadata(providerFileId: string): Promise<ProviderFileMetadata | null>;
   findUploadFile?(uploadId: string): Promise<ProviderFileMetadata | null>;
   listChanges?(cursor: string | null): Promise<{

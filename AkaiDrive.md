@@ -1729,7 +1729,7 @@ AkaiDrive must clearly distinguish logical organization from provider-side folde
 | Email Delivery     | HTTPS Webhook -> Google Apps Script (`MailApp`)          |
 | Streaming Uploads  | Client `16 MiB` sequential chunks (`PUT /api/uploads/:id/chunk`) |
 | Rate Limiting      | Cloudflare Cache API per-IP sliding/fixed windows        |
-| Testing            | Vitest 2 (9 test suites / 41 unit & integration tests)   |
+| Testing            | Vitest 2 (9 test suites / 49 unit & integration tests)   |
 | Legal & Branding   | Public `/privacy`, `/terms`, `/logo.png`, Verified GCP Brand |
 
 ---

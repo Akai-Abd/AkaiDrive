@@ -173,7 +173,6 @@ export function ApiKeysPage() {
           <div className="text-cyan-400 font-sans font-bold text-sm">cURL Example</div>
           <pre>{`curl -X POST ${origin}/api/v1/uploads \\
   -H "Authorization: Bearer YOUR_API_KEY" \\
-  -H "X-File-Size: $(stat -c%s archive.zip)" \\
   -F "file=@archive.zip"`}</pre>
         </div>
 

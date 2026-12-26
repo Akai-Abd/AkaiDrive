@@ -179,7 +179,7 @@ export const files = sqliteTable(
   },
   (t) => [
     index('files_user_folder_status_idx').on(t.userId, t.folderId, t.status),
-    index('files_storage_provider_id_idx').on(t.storageAccountId, t.providerFileId),
+    uniqueIndex('files_storage_provider_id_idx').on(t.storageAccountId, t.providerFileId),
   ],
 );
 

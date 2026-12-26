@@ -106,7 +106,7 @@ import { buildApp } from '../app.js';
 import { encryptSecret, hashPassword } from '../lib/crypto.js';
 import { escapeIlike, isValidUuid } from '../lib/validation.js';
 import { GoogleDriveAdapter } from '../providers/google-drive.js';
-import { signShareUnlockCookie, verifyShareUnlockCookie } from '../services/sharing.js';
+import { signShareUnlockCookie, verifyShareUnlockCookie, buildFileStreamResponse } from '../services/sharing.js';
 import type { AppHono } from '../types/hono.js';
 
 async function injectReq(
@@ -377,6 +377,34 @@ describe('Validation, Drive retry, and Sharing integration', () => {
     ).toBe('other');
   });
 
+  it('should sanitize unsafe inline Content-Type headers and add CSP sandbox', () => {
+    const makeStream = () => new ReadableStream<Uint8Array>({ start: (c) => c.close() });
+
+    const xmlRes = buildFileStreamResponse(
+      { name: 'payload.xml', mimeType: 'text/xml' },
+      { stream: makeStream(), status: 200, contentType: 'text/xml; charset=utf-8' },
+      { wantsDownload: false },
+    );
+    expect(xmlRes.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(xmlRes.headers.get('content-security-policy')).toBe('sandbox');
+
+    const mismatchRes = buildFileStreamResponse(
+      { name: 'notes.txt', mimeType: 'text/plain' },
+      { stream: makeStream(), status: 200, contentType: 'text/html; charset=utf-8' },
+      { wantsDownload: false },
+    );
+    expect(mismatchRes.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(mismatchRes.headers.get('content-security-policy')).toBe('sandbox');
+
+    const pdfRes = buildFileStreamResponse(
+      { name: 'doc.pdf', mimeType: 'application/pdf' },
+      { stream: makeStream(), status: 200, contentType: 'application/pdf' },
+      { wantsDownload: false },
+    );
+    expect(pdfRes.headers.get('content-type')).toBe('application/pdf');
+    expect(pdfRes.headers.get('content-security-policy')).toBeNull();
+  });
+
   it('should clear activity log and support bulk permanent delete', async () => {
     const app = buildApp();
     mockDbState.selectQueue = [[mockDbState.sessionRow!]];
@@ -613,6 +641,73 @@ describe('Validation, Drive retry, and Sharing integration', () => {
     expect(res.headers.location).toBe(
       'http://localhost:5173/login?verifyPending=1&email=googleuser%40gmail.com',
     );
+    expect(res.cookies.some((c) => c.name === 'akd_session')).toBe(false);
+  });
+
+  it('should refuse silent Google OAuth linking to an existing password account', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'gid';
+    process.env.GOOGLE_CLIENT_SECRET = 'gsec';
+    resetEnvCacheForTest();
+    mockDbState.sessionRow = null;
+    mockDbState.selectQueue = [
+      [],
+      [],
+      [],
+      [], // googleSubjectId lookup misses
+      [
+        {
+          id: '66666666-6666-4666-8666-666666666666',
+          name: 'Victim',
+          email: 'victim@gmail.com',
+          role: 'user',
+          passwordHash: 'pbkdf2:10000:aa:bb',
+          googleSubjectId: null,
+          emailVerifiedAt: new Date(),
+        },
+      ], // email lookup hits existing password account
+      [{ key: 'email_verification_required', valueEncrypted: 'false', isSecret: false }],
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'gsub-victim',
+            email: 'victim@gmail.com',
+            name: 'Victim',
+            email_verified: true,
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const state = await encryptSecret(
+      JSON.stringify({
+        nonce: 'nonce-link',
+        mode: 'login',
+        includeDriveScope: false,
+        userId: null,
+        exp: Date.now() + 60_000,
+      }),
+      process.env.ENCRYPTION_KEY!,
+    );
+
+    const app = buildApp();
+    const res = await injectReq(app, {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`,
+      cookies: { akd_oauth_state: 'nonce-link' },
+    });
+
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toContain('error=');
     expect(res.cookies.some((c) => c.name === 'akd_session')).toBe(false);
   });
 });

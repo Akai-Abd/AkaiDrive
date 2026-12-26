@@ -1,10 +1,26 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
 import { getEnv } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
 import { files, folders, permissions, shares } from '../db/schema.js';
 import { bytesToBase64Url, sha256Hex, timingSafeEqualBytes } from '../lib/crypto.js';
 import type { DownloadResult } from '../providers/types.js';
+
+const UNSAFE_INLINE_MIMES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'text/xml',
+  'application/xml',
+]);
+
+function normalizeMime(raw: string | undefined): string {
+  return (raw ?? '').split(';')[0].trim().toLowerCase();
+}
+
+function isUnsafeInlineMime(mime: string): boolean {
+  return UNSAFE_INLINE_MIMES.has(mime) || mime.endsWith('+xml');
+}
 
 export function buildFileStreamResponse(
   file: { name: string; mimeType: string },
@@ -15,12 +31,16 @@ export function buildFileStreamResponse(
   const forceDownload = options.wantsDownload || !inlineOk;
   const safeName = file.name.replace(/["\\\r\n]/g, '_');
   const resolvedMime = resolvePreviewMime(file.mimeType, file.name);
+  const upstreamMime = normalizeMime(result.contentType);
+  const candidateMime =
+    upstreamMime && upstreamMime !== 'application/octet-stream'
+      ? result.contentType!
+      : resolvedMime;
+  const candidateBase = normalizeMime(candidateMime);
   const contentType =
-    !forceDownload && (resolvedMime === 'text/html' || resolvedMime === 'image/svg+xml')
+    !forceDownload && (isUnsafeInlineMime(candidateBase) || isUnsafeInlineMime(resolvedMime))
       ? 'text/plain; charset=utf-8'
-      : result.contentType && result.contentType !== 'application/octet-stream'
-        ? result.contentType
-        : resolvedMime;
+      : candidateMime;
 
   const headers = new Headers();
   headers.set('Content-Type', contentType);
@@ -29,6 +49,9 @@ export function buildFileStreamResponse(
     `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
   );
   headers.set('X-Content-Type-Options', 'nosniff');
+  if (!forceDownload && candidateBase !== 'application/pdf') {
+    headers.set('Content-Security-Policy', 'sandbox');
+  }
   headers.set('Accept-Ranges', 'bytes');
   if (options.cacheControl) {
     headers.set('Cache-Control', options.cacheControl);
@@ -107,18 +130,24 @@ export async function getUserAccessForFolder(
     return { folder, access: { role: 'owner', allowDownload: true, allowDelete: true } };
   }
 
+  // shortcut: loads active owner folders + user folder permissions once; switch to a SQLite WITH RECURSIVE CTE if accounts exceed ~10k folders.
   const userPerms = await db
-    .select()
+    .select({
+      folderId: permissions.folderId,
+      role: permissions.role,
+      allowDownload: permissions.allowDownload,
+      allowDelete: permissions.allowDelete,
+    })
     .from(permissions)
-    .where(eq(permissions.granteeUserId, userId));
+    .where(and(eq(permissions.granteeUserId, userId), isNotNull(permissions.folderId)));
 
   if (userPerms.length === 0) return null;
 
   const permByFolderId = new Map(userPerms.filter((p) => p.folderId).map((p) => [p.folderId!, p]));
   const ownerFolders = await db
-    .select({ id: folders.id, parentId: folders.parentId, deletedAt: folders.deletedAt })
+    .select({ id: folders.id, parentId: folders.parentId })
     .from(folders)
-    .where(eq(folders.userId, folder.userId));
+    .where(and(eq(folders.userId, folder.userId), isNull(folders.deletedAt)));
   const folderMap = new Map(ownerFolders.map((f) => [f.id, f]));
 
   // Walk up ancestor IDs in memory (depth-capped to avoid cycles) and match closest folder permission
@@ -128,7 +157,7 @@ export async function getUserAccessForFolder(
   while (parentId && chainIds.length < 32 && !seen.has(parentId)) {
     seen.add(parentId);
     const parent = folderMap.get(parentId);
-    if (!parent || parent.deletedAt) break;
+    if (!parent) break;
     chainIds.push(parent.id);
     parentId = parent.parentId;
   }

@@ -683,13 +683,36 @@ export function registerAuthRoutes(app: AppHono): void {
         }
       } else {
         if (!user.googleSubjectId) {
-          await db
-            .update(users)
-            .set({
-              googleSubjectId: profile.sub,
-              ...(verificationRequired ? {} : { emailVerifiedAt: user.emailVerifiedAt ?? new Date() }),
-            })
-            .where(eq(users.id, user.id));
+          if (user.passwordHash) {
+            if (user.emailVerifiedAt) {
+              return c.redirect(
+                `${env.APP_URL}/login?error=${encodeURIComponent('An account with this email already exists. Please sign in with your password.')}`,
+              );
+            }
+            const now = new Date();
+            await db.batch([
+              db
+                .update(users)
+                .set({
+                  googleSubjectId: profile.sub,
+                  passwordHash: null,
+                  emailVerifiedAt: now,
+                  emailVerifyTokenHash: null,
+                  updatedAt: now,
+                })
+                .where(eq(users.id, user.id)),
+              db.delete(sessions).where(eq(sessions.userId, user.id)),
+            ]);
+            user = { ...user, googleSubjectId: profile.sub, passwordHash: null, emailVerifiedAt: now };
+          } else {
+            await db
+              .update(users)
+              .set({
+                googleSubjectId: profile.sub,
+                ...(verificationRequired ? {} : { emailVerifiedAt: user.emailVerifiedAt ?? new Date() }),
+              })
+              .where(eq(users.id, user.id));
+          }
         }
 
         if (verificationRequired && !user.emailVerifiedAt) {
@@ -771,6 +794,7 @@ export function registerAuthRoutes(app: AppHono): void {
             accountEmail: profile.email,
             credentialsEncrypted: credsPayload,
             status: 'connected',
+            ...(existingAccount.status === 'disconnected' ? { syncCursor: null } : {}),
             lastError: null,
             updatedAt: new Date(),
           })

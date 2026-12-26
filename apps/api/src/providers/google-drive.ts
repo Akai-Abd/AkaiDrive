@@ -408,6 +408,41 @@ export class GoogleDriveAdapter implements StorageProvider {
     }
   }
 
+  async copy(providerFileId: string, newName: string): Promise<ProviderFileMetadata> {
+    const res = await this.driveFetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(providerFileId)}/copy?fields=id,name,mimeType,size,md5Checksum,modifiedTime,trashed,parents`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newName }),
+      },
+    );
+    if (!res.ok) {
+      const detail = await this.readDriveError(res);
+      throw new Error(`Drive copy failed (${res.status})${detail ? `: ${detail}` : ''}`);
+    }
+    const f = (await res.json()) as {
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      md5Checksum?: string;
+      modifiedTime?: string;
+      trashed?: boolean;
+      parents?: string[];
+    };
+    return {
+      providerFileId: f.id,
+      name: f.name,
+      mimeType: f.mimeType,
+      sizeBytes: f.size ? Number(f.size) : 0,
+      checksum: f.md5Checksum,
+      modifiedAt: f.modifiedTime ? new Date(f.modifiedTime) : undefined,
+      trashed: f.trashed,
+      parents: f.parents,
+    };
+  }
+
   async getMetadata(providerFileId: string): Promise<ProviderFileMetadata | null> {
     const res = await this.driveFetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(providerFileId)}?fields=id,name,mimeType,size,md5Checksum,modifiedTime,trashed,parents`,

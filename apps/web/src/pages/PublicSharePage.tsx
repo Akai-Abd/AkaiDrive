@@ -201,6 +201,7 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
                     <iframe
                       src={contentUrlFor(data.file.id)}
                       title={data.file.name}
+                      sandbox={kind === 'text' ? '' : undefined}
                       className="w-full h-[70vh] bg-white rounded-lg"
                     />
                   </div>

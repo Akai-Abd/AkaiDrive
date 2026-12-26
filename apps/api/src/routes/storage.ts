@@ -355,6 +355,7 @@ export function registerStorageRoutes(app: AppHono): void {
         .set({
           status: 'disconnected',
           isEnabled: false,
+          syncCursor: null,
           credentialsEncrypted: emptyCreds,
           updatedAt: now,
         })

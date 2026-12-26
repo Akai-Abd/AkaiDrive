@@ -76,7 +76,7 @@ export function registerSharesRoutes(app: AppHono): void {
       .object({
         fileId: z.string().uuid().optional(),
         folderId: z.string().uuid().optional(),
-        password: z.string().min(4).max(128).nullable().optional(),
+        password: z.string().min(8, 'Share password must be at least 8 characters').max(128).nullable().optional(),
         allowDownload: z.boolean().default(true),
         expiresAt: z.string().datetime().nullable().optional(),
       })
@@ -185,7 +185,7 @@ export function registerSharesRoutes(app: AppHono): void {
       allowDownload: z.boolean().optional(),
       isActive: z.boolean().optional(),
       expiresAt: z.string().datetime().nullable().optional(),
-      password: z.string().min(4).max(128).nullable().optional(),
+      password: z.string().min(8, 'Share password must be at least 8 characters').max(128).nullable().optional(),
     });
     const parsed = schema.safeParse(await parseJsonBody(c));
     if (!parsed.success) {

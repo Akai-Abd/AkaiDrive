@@ -7,6 +7,7 @@ import {
   inArray,
   isNull,
   lte,
+  ne,
   or,
   sql,
   type AnyColumn,
@@ -29,6 +30,27 @@ import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
 
 function likeLower(column: AnyColumn, pattern: string): SQL {
   return sql`lower(${column}) like ${pattern.toLowerCase()} escape '\\'`;
+}
+
+async function hasOtherFileReference(
+  db: Database,
+  file: Pick<typeof files.$inferSelect, 'id' | 'storageAccountId' | 'providerFileId'>,
+  excludingIds: string[] = [file.id],
+): Promise<boolean> {
+  const rows = await db
+    .select({ id: files.id })
+    .from(files)
+    .where(
+      and(
+        eq(files.storageAccountId, file.storageAccountId),
+        eq(files.providerFileId, file.providerFileId),
+        excludingIds.length === 1
+          ? ne(files.id, excludingIds[0])
+          : sql`${files.id} NOT IN (${sql.join(excludingIds.map((id) => sql`${id}`), sql`, `)})`,
+      ),
+    )
+    .limit(1);
+  return rows.length > 0;
 }
 
 async function fetchAccountMap(accountIds: string[], db: Database) {
@@ -245,6 +267,23 @@ export function registerFileRoutes(app: AppHono): void {
     }
 
     if (parsed.data.parentId !== undefined && parsed.data.parentId !== null) {
+      const [parentFolder] = await db
+        .select({ id: folders.id })
+        .from(folders)
+        .where(
+          and(
+            eq(folders.id, parsed.data.parentId),
+            eq(folders.userId, userId),
+            isNull(folders.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (!parentFolder) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Destination folder not found' } },
+          404,
+        );
+      }
       const descendants = await getDescendantFolderIds(userId, id);
       if (descendants.includes(parsed.data.parentId)) {
         return c.json(
@@ -512,10 +551,25 @@ export function registerFileRoutes(app: AppHono): void {
     }
     const existing = resolved.file;
 
-    if (parsed.data.folderId) {
-      const folderAccess = await getUserAccessForFolder(userId, parsed.data.folderId, db);
-      if (!folderAccess || folderAccess.access.role === 'viewer') {
-        return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Destination folder not found' } }, 404);
+    if (parsed.data.folderId !== undefined && parsed.data.folderId !== existing.folderId) {
+      if (parsed.data.folderId === null) {
+        if (resolved.access.role !== 'owner') {
+          return c.json(
+            { success: false, error: { code: 'FORBIDDEN', message: 'Only the file owner can move a file to root' } },
+            403,
+          );
+        }
+      } else {
+        const folderAccess = await getUserAccessForFolder(userId, parsed.data.folderId, db);
+        if (!folderAccess || folderAccess.access.role === 'viewer') {
+          return c.json({ success: false, error: { code: 'NOT_FOUND', message: 'Destination folder not found' } }, 404);
+        }
+        if (folderAccess.folder.userId !== existing.userId) {
+          return c.json(
+            { success: false, error: { code: 'FORBIDDEN', message: 'Cannot move a file into another user\'s folder' } },
+            403,
+          );
+        }
       }
     }
 
@@ -659,16 +713,25 @@ export function registerFileRoutes(app: AppHono): void {
     );
 
     const deletedFiles: typeof owned = [];
+    const refundCandidates: typeof owned = [];
+    const remoteDeletedKeys = new Set<string>();
     for (let i = 0; i < owned.length; i += 5) {
       await Promise.all(
         owned.slice(i, i + 5).map(async (file) => {
           const account = accountMap.get(file.storageAccountId);
+          const refKey = `${file.storageAccountId}:${file.providerFileId}`;
           if (file.status !== 'missing' && account && account.status !== 'disconnected') {
             try {
-              const adapter = await createProviderAdapter(account);
-              await adapter.delete(file.providerFileId);
+              const sharedElsewhere = await hasOtherFileReference(db, file, ownedIds);
+              if (!sharedElsewhere && !remoteDeletedKeys.has(refKey)) {
+                remoteDeletedKeys.add(refKey);
+                const adapter = await createProviderAdapter(account);
+                await adapter.delete(file.providerFileId);
+                refundCandidates.push(file);
+              }
               deletedFiles.push(file);
             } catch (err) {
+              remoteDeletedKeys.delete(refKey);
               if (isAuthExpiredError(err)) {
                 deletedFiles.push(file);
               }
@@ -676,6 +739,7 @@ export function registerFileRoutes(app: AppHono): void {
             }
           } else {
             deletedFiles.push(file);
+            if (file.status !== 'missing') refundCandidates.push(file);
           }
         }),
       );
@@ -683,10 +747,7 @@ export function registerFileRoutes(app: AppHono): void {
     if (deletedFiles.length > 0) {
       const deletedIds = deletedFiles.map((f) => f.id);
       await db.delete(files).where(inArray(files.id, deletedIds));
-      await refundAccountQuotas(
-        db,
-        deletedFiles.filter((f) => f.status !== 'missing'),
-      );
+      await refundAccountQuotas(db, refundCandidates);
       await recordActivity({
         userId,
         action: 'file.permanent_deleted',
@@ -820,28 +881,32 @@ export function registerFileRoutes(app: AppHono): void {
       .where(eq(storageAccounts.id, existing.storageAccountId))
       .limit(1);
 
+    let sharedElsewhere = false;
     if (existing.status !== 'missing' && account && account.status !== 'disconnected') {
-      try {
-        const adapter = await createProviderAdapter(account);
-        await adapter.delete(existing.providerFileId);
-      } catch (err) {
-        if (!isAuthExpiredError(err)) {
-          return c.json(
-            {
-              success: false,
-              error: {
-                code: 'PROVIDER_UNAVAILABLE',
-                message: err instanceof Error ? err.message : 'Failed to delete file from Google Drive',
+      sharedElsewhere = await hasOtherFileReference(db, existing);
+      if (!sharedElsewhere) {
+        try {
+          const adapter = await createProviderAdapter(account);
+          await adapter.delete(existing.providerFileId);
+        } catch (err) {
+          if (!isAuthExpiredError(err)) {
+            return c.json(
+              {
+                success: false,
+                error: {
+                  code: 'PROVIDER_UNAVAILABLE',
+                  message: err instanceof Error ? err.message : 'Failed to delete file from Google Drive',
+                },
               },
-            },
-            502,
-          );
+              502,
+            );
+          }
         }
       }
     }
 
     await db.delete(files).where(eq(files.id, id));
-    if (existing.status !== 'missing') {
+    if (existing.status !== 'missing' && !sharedElsewhere) {
       await refundAccountQuotas(db, [existing]);
     }
 

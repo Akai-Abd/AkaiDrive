@@ -7,6 +7,7 @@ import { getFileExtension } from '../lib/validation.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import type { ProviderFileMetadata, StorageProvider } from '../providers/types.js';
 import { DEFAULT_UPLOAD_CHUNK_SIZE, streamInChunks } from './chunker.js';
+import { isAuthExpiredError } from './google-oauth.js';
 import { reserveDestinationAndCreateUpload, RoutingError } from './routing.js';
 import { getUserAccessForFolder } from './sharing.js';
 
@@ -66,8 +67,16 @@ export async function initiateUpload(input: {
     idempotencyKey: input.idempotencyKey ?? null,
   });
 
-  if (deduplicated && (upload.providerUploadId || upload.status === 'completed')) {
-    return { upload, account };
+  if (deduplicated) {
+    if (upload.providerUploadId || upload.status === 'completed') {
+      return { upload, account };
+    }
+    if (upload.status === 'preparing') {
+      throw new RoutingError(
+        'PROVIDER_UNAVAILABLE',
+        'Upload initialization is already in progress. Please retry shortly.',
+      );
+    }
   }
 
   try {
@@ -517,12 +526,16 @@ export async function cancelUpload(uploadId: string, userId: string): Promise<vo
 export async function cleanupExpiredUploads(): Promise<number> {
   const db = getDb();
   const now = new Date();
+  // Partial uploads with uploadedBytes > 0 are recovered by reconcileStaleUploads to avoid duplicate Drive lookups.
   const expired = await db
     .select()
     .from(uploads)
     .where(
       and(
-        inArray(uploads.status, ['queued', 'preparing', 'uploading']),
+        or(
+          inArray(uploads.status, ['queued', 'preparing']),
+          and(eq(uploads.status, 'uploading'), eq(uploads.uploadedBytes, 0)),
+        ),
         lt(uploads.expiresAt, now),
       ),
     )
@@ -535,20 +548,13 @@ export async function cleanupExpiredUploads(): Promise<number> {
         .from(storageAccounts)
         .where(eq(storageAccounts.id, up.storageAccountId))
         .limit(1);
-      if (account) {
-        const adapter = await createProviderAdapter(account);
-        if (up.uploadedBytes > 0 && adapter.findUploadFile) {
-          try {
-            const found = await adapter.findUploadFile(up.id);
-            if (found) {
-              await finalizeUploadRecord(db, up, found, found.sizeBytes || up.uploadedBytes);
-              continue;
-            }
-          } catch {
-            continue;
-          }
+      if (account && account.status !== 'disconnected') {
+        try {
+          const adapter = await createProviderAdapter(account);
+          await adapter.abortUpload(up.providerUploadId, up.providerKey ?? undefined);
+        } catch {
+          // Best-effort abort; still release reservation and expire the stale upload row below.
         }
-        await adapter.abortUpload(up.providerUploadId, up.providerKey ?? undefined);
       }
     }
     await db
@@ -712,8 +718,8 @@ export async function reconcileStaleUploads(staleBeforeMs = 2 * 60 * 1000): Prom
       continue;
     }
 
-    const adapter = await createProviderAdapter(account);
     try {
+      const adapter = await createProviderAdapter(account);
       const found = adapter.findUploadFile ? await adapter.findUploadFile(up.id) : null;
       if (found) {
         const fileRow = await finalizeUploadRecord(
@@ -759,8 +765,21 @@ export async function reconcileStaleUploads(staleBeforeMs = 2 * 60 * 1000): Prom
           .where(eq(uploads.id, up.id));
         reconciled += 1;
       }
-    } catch {
-      // Leave in current state so a subsequent reconciliation pass can retry.
+    } catch (err) {
+      if (up.expiresAt < now && isAuthExpiredError(err)) {
+        await db
+          .update(uploads)
+          .set({
+            status: 'failed',
+            reservedBytes: 0,
+            errorCode: 'PROVIDER_UNAVAILABLE',
+            errorMessage: err instanceof Error ? err.message : 'Storage account authorization expired',
+            updatedAt: now,
+          })
+          .where(eq(uploads.id, up.id));
+        reconciled += 1;
+      }
+      // Leave transient errors in current state so a subsequent reconciliation pass can retry.
     }
   }
 

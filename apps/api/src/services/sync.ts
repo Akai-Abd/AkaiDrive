@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import type { ConflictResolution } from '@akaidrive/shared';
 import { getDb } from '../db/index.js';
 import { files, storageAccounts, syncJobs } from '../db/schema.js';
@@ -25,6 +25,29 @@ export async function syncStorageAccount(
     throw new Error('Synchronization is only supported for Google Drive accounts');
   }
 
+  if (account.status === 'disconnected') {
+    throw new Error('Storage account is disconnected');
+  }
+  if (account.status === 'syncing') {
+    throw new Error('Synchronization is already in progress for this account');
+  }
+
+  const [claimed] = await db
+    .update(storageAccounts)
+    .set({ status: 'syncing', updatedAt: new Date() })
+    .where(
+      and(
+        eq(storageAccounts.id, account.id),
+        ne(storageAccounts.status, 'syncing'),
+        ne(storageAccounts.status, 'disconnected'),
+      ),
+    )
+    .returning({ id: storageAccounts.id });
+
+  if (!claimed) {
+    throw new Error('Synchronization is already in progress or account is disconnected');
+  }
+
   const [job] = await db
     .insert(syncJobs)
     .values({
@@ -33,11 +56,6 @@ export async function syncStorageAccount(
       status: 'running',
     })
     .returning();
-
-  await db
-    .update(storageAccounts)
-    .set({ status: 'syncing', updatedAt: new Date() })
-    .where(eq(storageAccounts.id, account.id));
 
   let changesCount = 0;
   let errorsCount = 0;
@@ -344,13 +362,7 @@ export async function resolveConflict(
     return updated;
   }
 
-  // save_both: keep AkaiDrive record as active and insert a second metadata entry for provider version
-  const [updated] = await db
-    .update(files)
-    .set({ status: 'active', conflictDataJson: null, updatedAt: new Date() })
-    .where(eq(files.id, file.id))
-    .returning();
-
+  // save_both: create an independent copy on the storage provider so deleting one never deletes the other
   const copyName = conflict.providerName
     ? (() => {
         const { stem, extWithDot } = splitFileName(conflict.providerName);
@@ -358,19 +370,39 @@ export async function resolveConflict(
       })()
     : `${file.name} (provider copy)`;
 
+  const [account] = await db
+    .select()
+    .from(storageAccounts)
+    .where(eq(storageAccounts.id, file.storageAccountId))
+    .limit(1);
+
+  if (!account || account.status === 'disconnected') {
+    throw new Error('Storage account is disconnected; cannot create a second copy');
+  }
+
+  const adapter = await createProviderAdapter(account);
+  if (!adapter.copy) {
+    throw new Error('Storage provider does not support duplicating files for save_both');
+  }
+  const copied = await adapter.copy(file.providerFileId, copyName);
+
+  const [updated] = await db
+    .update(files)
+    .set({ status: 'active', conflictDataJson: null, updatedAt: new Date() })
+    .where(eq(files.id, file.id))
+    .returning();
+
   await db.insert(files).values({
     userId: file.userId,
     folderId: file.folderId,
     storageAccountId: file.storageAccountId,
-    providerFileId: file.providerFileId,
+    providerFileId: copied.providerFileId,
     name: copyName,
-    mimeType: file.mimeType,
+    mimeType: copied.mimeType || file.mimeType,
     extension: getFileExtension(copyName),
-    sizeBytes: conflict.providerSizeBytes ?? file.sizeBytes,
-    checksum: conflict.providerChecksum ?? file.checksum,
-    providerModifiedAt: conflict.providerModifiedAt
-      ? new Date(conflict.providerModifiedAt)
-      : new Date(),
+    sizeBytes: copied.sizeBytes || conflict.providerSizeBytes || file.sizeBytes,
+    checksum: copied.checksum ?? conflict.providerChecksum ?? file.checksum,
+    providerModifiedAt: copied.modifiedAt ?? new Date(),
     status: 'active',
   });
 

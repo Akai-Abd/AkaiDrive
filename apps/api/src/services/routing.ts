@@ -1,5 +1,5 @@
 import type { ProviderStatus, RoutingPolicy } from '@akaidrive/shared';
-import { and, asc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, lt, lte, or, sql } from 'drizzle-orm';
 import { getDb, type Database } from '../db/index.js';
 import { routingState, storageAccounts, uploads } from '../db/schema.js';
 
@@ -310,6 +310,7 @@ export async function reserveDestinationAndCreateUpload(
     const selectedAccount = lockedAccounts.find((a) => a.id === selected.accountId)!;
 
     // Verify no concurrent request oversubscribed this account between read and insert.
+    // Order deterministically by (createdAt, id) so only newer overlapping reservations back off.
     if (selectedAccount.quotaAvailableBytes !== null && input.expectedSizeBytes > 0) {
       const [checkRow] = await db
         .select({
@@ -321,6 +322,10 @@ export async function reserveDestinationAndCreateUpload(
             eq(uploads.storageAccountId, selected.accountId),
             inArray(uploads.status, ['queued', 'preparing', 'uploading', 'processing']),
             gt(uploads.expiresAt, now),
+            or(
+              lt(uploads.createdAt, uploadRow.createdAt),
+              and(eq(uploads.createdAt, uploadRow.createdAt), lte(uploads.id, uploadRow.id)),
+            ),
           ),
         );
       const totalReserved = Number(checkRow?.totalReserved ?? 0);
