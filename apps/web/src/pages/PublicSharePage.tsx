@@ -847,51 +847,68 @@ export function PublicSharePage({ embed = false }: { embed?: boolean }) {
           </div>
         ) : (
           <div className="glass-panel rounded-2xl p-5 space-y-4">
-            <nav aria-label="Shared folder path" className="flex flex-wrap items-center gap-1 text-sm">
-              <button
-                type="button"
-                onClick={() => setFolderState({ token, trail: EMPTY_FOLDER_TRAIL })}
-                aria-current={folderTrail.length === 0 ? 'page' : undefined}
-                className={`font-bold hover:underline cursor-pointer ${
-                  folderTrail.length === 0
-                    ? 'text-zinc-900 dark:text-zinc-100'
-                    : 'text-indigo-600 dark:text-cyan-400'
-                }`}
-              >
-                {data.rootFolder?.name || 'Shared Folder'}
-              </button>
-              {folderTrail.map((crumb, index) => {
-                const isLast = index === folderTrail.length - 1;
-                return (
-                  <React.Fragment key={crumb.id}>
-                    <ChevronRight
-                      className="w-4 h-4 text-zinc-400 dark:text-zinc-500 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setFolderState((prev) => ({
-                          token,
-                          trail: (prev.token === token ? prev.trail : EMPTY_FOLDER_TRAIL).slice(
-                            0,
-                            index + 1,
-                          ),
-                        }))
-                      }
-                      aria-current={isLast ? 'page' : undefined}
-                      className={`truncate max-w-[180px] sm:max-w-[260px] hover:underline cursor-pointer ${
-                        isLast
-                          ? 'font-semibold text-zinc-900 dark:text-zinc-100'
-                          : 'font-medium text-indigo-600 dark:text-cyan-400'
-                      }`}
-                    >
-                      {crumb.name}
-                    </button>
-                  </React.Fragment>
-                );
-              })}
-            </nav>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <nav aria-label="Shared folder path" className="flex flex-wrap items-center gap-1 text-sm min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setFolderState({ token, trail: EMPTY_FOLDER_TRAIL })}
+                  aria-current={folderTrail.length === 0 ? 'page' : undefined}
+                  className={`font-bold hover:underline cursor-pointer ${
+                    folderTrail.length === 0
+                      ? 'text-zinc-900 dark:text-zinc-100'
+                      : 'text-indigo-600 dark:text-cyan-400'
+                  }`}
+                >
+                  {data.rootFolder?.name || 'Shared Folder'}
+                </button>
+                {folderTrail.map((crumb, index) => {
+                  const isLast = index === folderTrail.length - 1;
+                  return (
+                    <React.Fragment key={crumb.id}>
+                      <ChevronRight
+                        className="w-4 h-4 text-zinc-400 dark:text-zinc-500 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFolderState((prev) => ({
+                            token,
+                            trail: (prev.token === token ? prev.trail : EMPTY_FOLDER_TRAIL).slice(
+                              0,
+                              index + 1,
+                            ),
+                          }))
+                        }
+                        aria-current={isLast ? 'page' : undefined}
+                        className={`truncate max-w-[180px] sm:max-w-[260px] hover:underline cursor-pointer ${
+                          isLast
+                            ? 'font-semibold text-zinc-900 dark:text-zinc-100'
+                            : 'font-medium text-indigo-600 dark:text-cyan-400'
+                        }`}
+                      >
+                        {crumb.name}
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </nav>
+
+              {data.type === 'folder' && data.allowDownload &&
+                (downloadsExhausted ? (
+                  <Badge tone="warning">Download limit reached</Badge>
+                ) : (
+                  <a
+                    href={`/api/public/shares/${encodeURIComponent(token || '')}/download-zip${
+                      folderId ? `?folderId=${encodeURIComponent(folderId)}` : ''
+                    }`}
+                    className="inline-flex items-center gap-2 min-h-[40px] sm:min-h-0 px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white text-xs font-semibold shadow-sm transition-colors shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Download Folder (.zip)</span>
+                  </a>
+                ))}
+            </div>
 
             {error ? (
               <div className="space-y-3 py-2">

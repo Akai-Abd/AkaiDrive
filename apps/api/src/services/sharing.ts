@@ -1,9 +1,14 @@
-import { and, eq, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import { isInlinePreviewable, resolvePreviewMime } from '@akaidrive/shared';
 import { getEnv } from '../config/env.js';
 import { getDb, type Database } from '../db/index.js';
-import { files, folders, permissions, shares } from '../db/schema.js';
+import { files, folders, permissions, shares, storageAccounts } from '../db/schema.js';
 import { bytesToBase64Url, sha256Hex, timingSafeEqualBytes } from '../lib/crypto.js';
+import {
+  MAX_ZIP_FILES,
+  MAX_ZIP_TOTAL_BYTES,
+  sanitizeZipPathSegment,
+} from '../lib/zip-stream.js';
 import type { DownloadResult } from '../providers/types.js';
 
 const UNSAFE_INLINE_MIMES = new Set([
@@ -325,4 +330,119 @@ export async function refundShareUploadBudget(
       uploadedTotalBytes: sql`max(0, ${shares.uploadedTotalBytes} - ${bytes})`,
     })
     .where(eq(shares.id, shareId));
+}
+
+export interface ZipPlanItem {
+  entryPath: string;
+  file: typeof files.$inferSelect;
+  account: typeof storageAccounts.$inferSelect;
+}
+
+export interface ZipPlanError {
+  status: 409 | 413;
+  code: 'PROVIDER_UNAVAILABLE' | 'ZIP_LIMIT_EXCEEDED';
+  message: string;
+}
+
+export async function validateAndHydrateZipItems(
+  entries: Array<{ entryPath: string; file: typeof files.$inferSelect }>,
+  db: Database = getDb(),
+): Promise<{ items: ZipPlanItem[]; totalBytes: number } | { error: ZipPlanError }> {
+  if (entries.length > MAX_ZIP_FILES) {
+    return {
+      error: {
+        status: 413,
+        code: 'ZIP_LIMIT_EXCEEDED',
+        message: `Archive exceeds maximum of ${MAX_ZIP_FILES} files`,
+      },
+    };
+  }
+
+  let totalBytes = 0;
+  for (const entry of entries) {
+    totalBytes += Math.max(0, entry.file.sizeBytes);
+    if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+      return {
+        error: {
+          status: 413,
+          code: 'ZIP_LIMIT_EXCEEDED',
+          message: `Archive exceeds maximum size of ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MiB`,
+        },
+      };
+    }
+  }
+
+  const accountIds = Array.from(new Set(entries.map((e) => e.file.storageAccountId)));
+  const accountRows =
+    accountIds.length > 0
+      ? await db.select().from(storageAccounts).where(inArray(storageAccounts.id, accountIds))
+      : [];
+  const accountMap = new Map(accountRows.map((a) => [a.id, a]));
+
+  const items: ZipPlanItem[] = [];
+  for (const entry of entries) {
+    const account = accountMap.get(entry.file.storageAccountId);
+    if (!account || account.status === 'disconnected') {
+      return {
+        error: {
+          status: 409,
+          code: 'PROVIDER_UNAVAILABLE',
+          message: `Storage account for "${entry.file.name}" is unavailable`,
+        },
+      };
+    }
+    items.push({ entryPath: entry.entryPath, file: entry.file, account });
+  }
+
+  return { items, totalBytes };
+}
+
+export async function collectFolderZipPlan(
+  rootFolder: Pick<typeof folders.$inferSelect, 'id' | 'userId'>,
+  db: Database = getDb(),
+): Promise<{ items: ZipPlanItem[]; totalBytes: number } | { error: ZipPlanError }> {
+  const ownerFolders = await db
+    .select({ id: folders.id, parentId: folders.parentId, name: folders.name })
+    .from(folders)
+    .where(and(eq(folders.userId, rootFolder.userId), isNull(folders.deletedAt)));
+
+  const childrenByParent = new Map<string, Array<{ id: string; name: string }>>();
+  for (const folder of ownerFolders) {
+    if (!folder.parentId) continue;
+    const list = childrenByParent.get(folder.parentId) ?? [];
+    list.push({ id: folder.id, name: folder.name });
+    childrenByParent.set(folder.parentId, list);
+  }
+
+  const pathByFolderId = new Map<string, string>();
+  pathByFolderId.set(rootFolder.id, '');
+  const queue: string[] = [rootFolder.id];
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const currentPrefix = pathByFolderId.get(currentId) ?? '';
+    const children = childrenByParent.get(currentId) ?? [];
+    for (const child of children) {
+      if (pathByFolderId.has(child.id)) continue;
+      const safeName = sanitizeZipPathSegment(child.name, 'folder');
+      pathByFolderId.set(child.id, currentPrefix ? `${currentPrefix}/${safeName}` : safeName);
+      queue.push(child.id);
+    }
+  }
+
+  const folderIds = Array.from(pathByFolderId.keys());
+  const folderFiles = await db
+    .select()
+    .from(files)
+    .where(and(inArray(files.folderId, folderIds), eq(files.status, 'active')));
+
+  const entries = folderFiles.map((file) => {
+    const dir = file.folderId ? (pathByFolderId.get(file.folderId) ?? '') : '';
+    const safeFileName = sanitizeZipPathSegment(file.name, 'file');
+    return {
+      entryPath: dir ? `${dir}/${safeFileName}` : safeFileName,
+      file,
+    };
+  });
+
+  return validateAndHydrateZipItems(entries, db);
 }

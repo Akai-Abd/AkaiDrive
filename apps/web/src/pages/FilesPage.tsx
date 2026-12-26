@@ -18,6 +18,7 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  FolderUp,
   Grid,
   List,
   Pencil,
@@ -143,6 +144,57 @@ function hasDraggedFiles(event: React.DragEvent): boolean {
   return Array.from(event.dataTransfer.types).includes('Files');
 }
 
+interface DroppedEntryFile {
+  file: File;
+  dirPath: string;
+}
+
+function readAllDirectoryEntries(entry: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> {
+  const reader = entry.createReader();
+  return new Promise((resolve, reject) => {
+    const collected: FileSystemEntry[] = [];
+    const readBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(collected);
+            return;
+          }
+          collected.push(...batch);
+          readBatch();
+        },
+        (err) => reject(err),
+      );
+    };
+    readBatch();
+  });
+}
+
+async function readEntryFiles(
+  entry: FileSystemEntry,
+  parentPath = '',
+): Promise<DroppedEntryFile[]> {
+  if (entry.isFile) {
+    const fileEntry = entry as FileSystemFileEntry;
+    const file = await new Promise<File>((resolve, reject) => {
+      fileEntry.file(resolve, reject);
+    });
+    return [{ file, dirPath: parentPath }];
+  }
+  if (entry.isDirectory) {
+    const dirEntry = entry as FileSystemDirectoryEntry;
+    const nextPath = parentPath ? `${parentPath}/${dirEntry.name}` : dirEntry.name;
+    const children = await readAllDirectoryEntries(dirEntry);
+    const out: DroppedEntryFile[] = [];
+    for (const child of children) {
+      const nested = await readEntryFiles(child, nextPath);
+      out.push(...nested);
+    }
+    return out;
+  }
+  return [];
+}
+
 export function FilesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlQuery = (searchParams.get('q') ?? '').trim();
@@ -203,8 +255,11 @@ export function FilesPage() {
   const [migrateError, setMigrateError] = useState('');
   const [migrateJobs, setMigrateJobs] = useState<MigrationJobProgress[]>([]);
   const [shareTarget, setShareTarget] = useState<{ type: 'file' | 'folder'; id: string; name: string } | null>(null);
+  const [folderUploadBusy, setFolderUploadBusy] = useState(false);
+  const [zipBusy, setZipBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
   const selectAllRef = useRef<HTMLInputElement>(null);
   const migrateAbortRef = useRef(false);
@@ -560,7 +615,118 @@ export function FilesPage() {
     }
   };
 
+  const uploadEntriesWithFolders = useCallback(
+    async (items: DroppedEntryFile[]) => {
+      if (items.length === 0) return;
+      setFolderUploadBusy(true);
+      try {
+        const uniqueDirs = Array.from(
+          new Set(
+            items
+              .map((item) => item.dirPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+              .filter(Boolean),
+          ),
+        );
+
+        const pathToFolderId: Record<string, string> = {};
+        for (let i = 0; i < uniqueDirs.length; i += 200) {
+          const chunk = uniqueDirs.slice(i, i + 200);
+          const res = await apiRequest<{ pathToFolderId: Record<string, string> }>(
+            '/api/folders/ensure-path',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                baseFolderId: currentFolderId,
+                paths: chunk,
+              }),
+            },
+          );
+          Object.assign(pathToFolderId, res.pathToFolderId);
+        }
+
+        const grouped = new Map<string | null, File[]>();
+        for (const item of items) {
+          const normalizedDir = item.dirPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          const targetFolderId = normalizedDir
+            ? (pathToFolderId[normalizedDir] ?? currentFolderId)
+            : currentFolderId;
+          const bucket = grouped.get(targetFolderId) ?? [];
+          bucket.push(item.file);
+          grouped.set(targetFolderId, bucket);
+        }
+
+        for (const [folderId, groupFiles] of grouped.entries()) {
+          enqueueFiles(groupFiles, {
+            folderId,
+            storageAccountId: manualAccountId || null,
+            onDone: () => {
+              void loadFiles();
+              void loadDuplicates(showDuplicates);
+            },
+          });
+        }
+
+        if (uniqueDirs.length > 0) {
+          await loadMeta();
+          await loadFiles();
+        }
+        toast.success(
+          `Queued ${items.length} file${items.length === 1 ? '' : 's'} across ${Math.max(1, uniqueDirs.length)} folder${uniqueDirs.length === 1 ? '' : 's'}`,
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Failed to prepare folder upload');
+      } finally {
+        setFolderUploadBusy(false);
+      }
+    },
+    [currentFolderId, enqueueFiles, manualAccountId, loadFiles, loadDuplicates, loadMeta, showDuplicates, toast],
+  );
+
+  const handleBulkDownloadZip = useCallback(async () => {
+    const fileIds = Array.from(selectedIds);
+    if (fileIds.length === 0 || zipBusy) return;
+    setZipBusy(true);
+    try {
+      const response = await fetch('/api/files/download-zip', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIds }),
+      });
+      if (!response.ok) {
+        let message = `Failed to download ZIP (${response.status})`;
+        try {
+          const errJson = (await response.json()) as { error?: { message?: string } };
+          if (errJson?.error?.message) message = errJson.error.message;
+        } catch {
+          // Keep status message
+        }
+        toast.error(message);
+        return;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'akaidrive-files.zip';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to download ZIP');
+    } finally {
+      setZipBusy(false);
+    }
+  }, [selectedIds, zipBusy, toast]);
+
   const buildFolderMenuItems = (folder: FolderItem): DropdownMenuItem[] => [
+    {
+      label: 'Download as ZIP',
+      icon: Download,
+      href: `/api/folders/${folder.id}/download`,
+      onSelect: () => {},
+    },
     {
       label: 'Share',
       icon: Share2,
@@ -663,6 +829,22 @@ export function FilesPage() {
         e.preventDefault();
         dragCounterRef.current = 0;
         setDragActive(false);
+
+        const dataItems = e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+        const entries = dataItems
+          .map((item) => item.webkitGetAsEntry?.() ?? null)
+          .filter((entry): entry is FileSystemEntry => entry !== null);
+        const hasDirectory = entries.some((entry) => entry.isDirectory);
+
+        if (hasDirectory) {
+          void Promise.all(entries.map((entry) => readEntryFiles(entry)))
+            .then((nested) => uploadEntriesWithFolders(nested.flat()))
+            .catch((err) => {
+              toast.error(err instanceof Error ? err.message : 'Failed to read dropped folder');
+            });
+          return;
+        }
+
         if (e.dataTransfer.files?.length) {
           enqueueFiles(e.dataTransfer.files, {
             folderId: currentFolderId,
@@ -733,6 +915,34 @@ export function FilesPage() {
           </Button>
 
           <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+            onChange={(e) => {
+              const selected = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = '';
+              if (selected.length === 0) return;
+              const items: DroppedEntryFile[] = selected.map((file) => {
+                const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+                const parts = rel.split('/');
+                const dirPath = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+                return { file, dirPath };
+              });
+              void uploadEntriesWithFolders(items);
+            }}
+          />
+          <Button
+            variant="secondary"
+            loading={folderUploadBusy}
+            onClick={() => folderInputRef.current?.click()}
+          >
+            <FolderUp className="w-4 h-4 text-cyan-500 shrink-0" aria-hidden="true" />
+            <span>Upload Folder</span>
+          </Button>
+
+          <input
             ref={fileInputRef}
             type="file"
             multiple
@@ -751,7 +961,11 @@ export function FilesPage() {
               }
             }}
           />
-          <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
+          <Button
+            variant="primary"
+            className="col-span-2 sm:col-span-1"
+            onClick={() => fileInputRef.current?.click()}
+          >
             <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Upload</span>
           </Button>
@@ -1181,6 +1395,15 @@ export function FilesPage() {
             {selectedIds.size} selected
           </span>
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={zipBusy}
+              onClick={() => void handleBulkDownloadZip()}
+            >
+              <Download className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
+              <span>Download as ZIP</span>
+            </Button>
             <Button
               variant="secondary"
               size="sm"

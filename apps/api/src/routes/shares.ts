@@ -13,12 +13,14 @@ import {
   verifyPassword,
 } from '../lib/crypto.js';
 import { isValidUuid } from '../lib/validation.js';
+import { buildZipResponseHeaders, createZipStoreStream } from '../lib/zip-stream.js';
 import { rateLimit } from '../lib/rate-limit.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import { RoutingError } from '../services/routing.js';
 import {
   buildFileStreamResponse,
+  collectFolderZipPlan,
   consumeShareDownload,
   findActiveShareByRawToken,
   getUserAccessForFolder,
@@ -714,6 +716,114 @@ export function registerSharesRoutes(app: AppHono): void {
       cacheControl: share.allowDownload ? undefined : 'no-store',
     });
   });
+
+  app.get(
+    '/api/public/shares/:token/download-zip',
+    rateLimit({ bucket: 'share-zip', maxRequests: 20, windowSeconds: 300 }),
+    async (c) => {
+      const token = c.req.param('token');
+      const requestedFolderId = c.req.query('folderId');
+      if (requestedFolderId && !isValidUuid(requestedFolderId)) {
+        return c.json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid folderId' } }, 400);
+      }
+
+      const db = getDb();
+      const share = await findActiveShareByRawToken(token, db);
+      if (!share) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Share link is invalid, expired, or revoked' } },
+          404,
+        );
+      }
+
+      if (share.mode === 'upload') {
+        return c.json(
+          { success: false, error: { code: 'FORBIDDEN', message: 'Upload drop-zone links cannot be used to download files' } },
+          403,
+        );
+      }
+
+      if (
+        share.passwordHash &&
+        !(await verifyShareUnlockCookie(
+          getCookie(c, `akd_share_${share.id}`),
+          share.id,
+          share.passwordHash,
+        ))
+      ) {
+        return c.json(
+          { success: false, error: { code: 'LOCKED', message: 'Password required to access this share' } },
+          403,
+        );
+      }
+
+      if (!share.allowDownload) {
+        return c.json(
+          { success: false, error: { code: 'FORBIDDEN', message: 'Downloads are disabled for this share' } },
+          403,
+        );
+      }
+
+      if (!share.folderId) {
+        return c.json(
+          { success: false, error: { code: 'VALIDATION_ERROR', message: 'ZIP download is only available for folder shares' } },
+          400,
+        );
+      }
+
+      const targetFolderId = requestedFolderId || share.folderId;
+      if (targetFolderId !== share.folderId) {
+        const isInside = await isFolderDescendantOf(targetFolderId, share.folderId, db);
+        if (!isInside) {
+          return c.json({ success: false, error: { code: 'FORBIDDEN', message: 'Folder is outside this share' } }, 403);
+        }
+      }
+
+      const [targetFolder] = await db
+        .select({ id: folders.id, userId: folders.userId, name: folders.name })
+        .from(folders)
+        .where(and(eq(folders.id, targetFolderId), isNull(folders.deletedAt)))
+        .limit(1);
+
+      if (!targetFolder) {
+        return c.json(
+          { success: false, error: { code: 'NOT_FOUND', message: 'Shared folder is no longer available' } },
+          404,
+        );
+      }
+
+      const plan = await collectFolderZipPlan(targetFolder, db);
+      if ('error' in plan) {
+        return c.json(
+          { success: false, error: { code: plan.error.code, message: plan.error.message } },
+          plan.error.status,
+        );
+      }
+
+      const consumed = await consumeShareDownload(share.id, share.maxDownloads !== null, db);
+      if (!consumed) {
+        return c.json(
+          { success: false, error: { code: 'GONE', message: 'Download limit reached for this share link' } },
+          410,
+        );
+      }
+
+      const entries = plan.items.map((item) => ({
+        path: item.entryPath,
+        modifiedAt: item.file.updatedAt,
+        openStream: async () => {
+          const adapter = await createProviderAdapter(item.account);
+          const result = await adapter.download(item.file.providerFileId, undefined, c.req.raw.signal);
+          return result.stream;
+        },
+      }));
+
+      return new Response(createZipStoreStream(entries), {
+        status: 200,
+        headers: buildZipResponseHeaders(targetFolder.name),
+      });
+    },
+  );
 
   app.post(
     '/api/public/requests/:token/init',
