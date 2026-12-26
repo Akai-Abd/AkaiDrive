@@ -5,6 +5,7 @@ import { getDb, runWithDb } from './db/index.js';
 import { files, folders, passwordResetTokens, sessions, storageAccounts } from './db/schema.js';
 import { createProviderAdapter } from './providers/factory.js';
 import { getRecycleRetentionDays } from './services/settings.js';
+import { refreshStaleAccountQuotas } from './services/quota-monitor.js';
 import { recoverStaleSyncs } from './services/sync.js';
 import { cleanupExpiredUploads, reconcileStaleUploads, refundAccountQuotas } from './services/uploads.js';
 import type { WorkerBindings } from './types/hono.js';
@@ -96,6 +97,14 @@ export default {
         await reconcileStaleUploads();
         await cleanupExpiredUploads();
         await recoverStaleSyncs();
+        try {
+          await refreshStaleAccountQuotas();
+        } catch (err) {
+          console.error(
+            'Cron quota refresh failed:',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
         await purgeExpiredRecycleBin();
       }),
     );
