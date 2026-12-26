@@ -48,6 +48,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   const [results, setResults] = useState<SearchFileResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const trimmedQuery = query.trim();
 
   useEffect(() => {
     if (!open) {
@@ -58,18 +59,18 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       return;
     }
 
-    const q = query.trim();
-    if (!q) {
+    if (!trimmedQuery) {
       setResults([]);
       setSearching(false);
       return;
     }
 
     let cancelled = false;
+    setResults([]);
     setSearching(true);
     const timer = window.setTimeout(() => {
       void apiRequest<{ files: SearchFileResult[] }>(
-        `/api/files?q=${encodeURIComponent(q)}&pageSize=8`,
+        `/api/files?q=${encodeURIComponent(trimmedQuery)}&pageSize=8`,
       )
         .then((res) => {
           if (!cancelled) setResults(res.files);
@@ -86,9 +87,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, open]);
+  }, [trimmedQuery, open]);
 
-  const trimmedQuery = query.trim();
   const filteredRoutes = useMemo(
     () =>
       QUICK_ROUTES.filter((r) =>

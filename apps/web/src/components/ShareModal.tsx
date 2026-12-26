@@ -16,6 +16,7 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
   const { toast } = useToast();
   const idPrefix = useId();
   const copyTimerRef = useRef<number | null>(null);
+  const requestGenRef = useRef(0);
 
   const [tab, setTab] = useState<'public' | 'invite'>('public');
 
@@ -37,6 +38,7 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    requestGenRef.current += 1;
     setTab('public');
     setAllowDownload(true);
     setPassword('');
@@ -47,6 +49,7 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
     setInviteRole('viewer');
     setInviteDownload(true);
     setInviteDelete(false);
+    setBusy(false);
     setNotice('');
     setError('');
     if (copyTimerRef.current !== null) {
@@ -57,6 +60,7 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
 
   useEffect(() => {
     return () => {
+      requestGenRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -97,6 +101,7 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
 
   const createPublicLink = async (e: React.FormEvent) => {
     e.preventDefault();
+    const requestGen = ++requestGenRef.current;
     setBusy(true);
     setError('');
     setNotice('');
@@ -116,17 +121,20 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
           expiresAt,
         }),
       });
+      if (requestGen !== requestGenRef.current) return;
       setCreatedToken(res.token);
       setPassword('');
     } catch (err) {
+      if (requestGen !== requestGenRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to create share link');
     } finally {
-      setBusy(false);
+      if (requestGen === requestGenRef.current) setBusy(false);
     }
   };
 
   const sendInvite = async (e: React.FormEvent) => {
     e.preventDefault();
+    const requestGen = ++requestGenRef.current;
     setBusy(true);
     setError('');
     setNotice('');
@@ -141,12 +149,14 @@ export function ShareModal({ open, onClose, target }: ShareModalProps) {
           allowDelete: inviteRole === 'editor' ? inviteDelete : false,
         }),
       });
+      if (requestGen !== requestGenRef.current) return;
       setNotice(`Shared with ${inviteEmail.trim()} as ${inviteRole}.`);
       setInviteEmail('');
     } catch (err) {
+      if (requestGen !== requestGenRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to invite user');
     } finally {
-      setBusy(false);
+      if (requestGen === requestGenRef.current) setBusy(false);
     }
   };
 

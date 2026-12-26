@@ -165,7 +165,7 @@ export function Modal({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 8 }}
             transition={{ type: 'spring', stiffness: 360, damping: 28 }}
-            className={`w-full ${maxWidthClass} max-h-[90dvh] flex flex-col glass-panel rounded-2xl overflow-hidden safe-pb sm:pb-0 focus:outline-none`}
+            className={`w-full ${maxWidthClass} max-h-[90dvh] flex flex-col glass-panel rounded-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 focus:outline-none`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-zinc-200/80 dark:border-white/10 flex items-start justify-between gap-3 shrink-0">
