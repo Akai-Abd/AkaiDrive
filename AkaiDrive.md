@@ -807,7 +807,7 @@ Conflict resolution should provide:
 
 - Keep AkaiDrive version.
 - Keep provider version.
-- Save both versions.
+- Save both versions (implemented as an independent Google Drive copy via `copy()` so deleting one never removes the other).
 
 ### **FR-SYNC-004: Synchronization Status**
 
@@ -898,7 +898,8 @@ Public links must use cryptographically secure random tokens.
 The system must support:
 
 - Rate limiting.
-- Optional password protection.
+- Optional password protection (minimum `8` characters).
+- Sandboxed inline preview headers (`Content-Security-Policy: sandbox` for non-PDF inline responses, unsafe XML/HTML/SVG MIME downgrades to `text/plain`, and iframe `sandbox=""` for text previews).
 - Expiration.
 - Revocation.
 - Access logging.
@@ -1292,7 +1293,7 @@ Requirements:
 
 # **9. Database Architecture (Cloudflare D1 / SQLite)**
 
-AkaiDrive maintains a 14-table metadata database on **Cloudflare D1 (SQLite)** managed with Drizzle ORM (`apps/api/src/db/schema.ts` and `apps/api/drizzle/0000_nice_ulik.sql`).
+AkaiDrive maintains a 14-table metadata database on **Cloudflare D1 (SQLite)** managed with Drizzle ORM (`apps/api/src/db/schema.ts` and `apps/api/drizzle/0000_nice_ulik.sql`, `0001_yummy_speed_demon.sql`).
 
 | Table | Purpose |
 | :--- | :--- |
@@ -1303,7 +1304,7 @@ AkaiDrive maintains a 14-table metadata database on **Cloudflare D1 (SQLite)** m
 | `storage_accounts` | Connected Google Drives, `AES-256-GCM` encrypted OAuth credentials, quota & sync cursors |
 | `routing_state` | Per-user `lastRoundRobinAccountId` cursor |
 | `folders` | Virtual folder hierarchy and soft-delete timestamps |
-| `files` | File metadata, `providerFileId`, MIME/extension, checksum, conflict payload, recycle timestamps |
+| `files` | File metadata, `providerFileId`, MIME/extension, checksum, conflict payload, recycle timestamps (unique index on `(storage_account_id, provider_file_id)` via `0001_yummy_speed_demon.sql`) |
 | `uploads` | Resumable upload sessions, byte progress, `partsJson`, reservations, idempotency keys |
 | `api_keys` | Developer API key hashes (`akd_live_...`), prefixes, revocations |
 | `shares` | Public share link hashes, optional passwords, expiration, download restrictions |

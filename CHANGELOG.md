@@ -8,6 +8,30 @@ Release headings reflect the product release versions tracked in `AkaiDrive.md` 
 ## [Unreleased]
 
 ### Added
+- `copy()` support on the storage provider interface and `GoogleDriveAdapter` (`apps/api/src/providers/types.ts`, `apps/api/src/providers/google-drive.ts`) for duplicating files on Google Drive.
+- Expanded regression test coverage across `audit-fixes.test.ts`, `security-and-recovery.test.ts`, and `sharing-and-fixes.test.ts`, bringing the Vitest suite from `9` files / `41` tests to `9` files / `49` tests.
+
+### Changed
+- Enforced a minimum `8`-character password (up from `4`) for public share links in both API validation (`apps/api/src/routes/shares.ts`) and `ShareModal.tsx`.
+- Changed `files_storage_provider_id_idx` in `apps/api/src/db/schema.ts` to a `uniqueIndex` on `(storage_account_id, provider_file_id)`, generated Drizzle migration `apps/api/drizzle/0001_yummy_speed_demon.sql`, and applied it to local (`11111111-1111-4111-8111-111111111111`) and remote production (`akaidrive`) D1 databases after verifying zero duplicate rows.
+- Updated `save_both` conflict resolution in `apps/api/src/services/sync.ts` to create an independent provider copy via `adapter.copy(...)` instead of pointing two DB rows at the same `providerFileId`.
+- Added `awaited` Cache API writes in `apps/api/src/lib/rate-limit.ts` (replacing background `scheduleBackground` writes).
+- Clarified server-side `DEFAULT_UPLOAD_CHUNK_SIZE = 8 MiB` rationale in `apps/api/src/services/chunker.ts` and removed the redundant `X-File-Size` header from the cURL snippet in `apps/web/src/pages/ApiKeysPage.tsx`.
+- Updated `UploadContext.tsx` retry flow to clear `cancelledRef`, reset `uploadId`, and best-effort cancel the previous upload session before re-queueing.
+
+### Fixed
+- Prevented concurrent duplicate sync runs via atomic status claiming (`status !== 'syncing'` and `status !== 'disconnected'`) and cleared `syncCursor` when disconnecting or reconnecting a disconnected Google Drive account (`apps/api/src/services/sync.ts`, `apps/api/src/routes/storage.ts`, `apps/api/src/routes/auth.ts`).
+- Prevented remote file deletion and double quota refunds when deleting or cron-purging a `files` row whose `(storage_account_id, provider_file_id)` is still referenced by another row (`apps/api/src/routes/files.ts`, `apps/api/src/worker.ts`).
+- Fixed concurrent upload quota reservation ordering in `apps/api/src/services/routing.ts` by scoping overlap checks deterministically by `(createdAt, id)` and hardened `initiateUpload` deduplication when an existing record is still `preparing`.
+- Restricted `cleanupExpiredUploads` to zero-byte/queued/preparing rows so partial uploads (`uploadedBytes > 0`) are reconciled solely by `reconcileStaleUploads`, and handled expired auth failures cleanly on stale uploads (`apps/api/src/services/uploads.ts`).
+- Filtered `getUserAccessForFolder` queries to non-null folder permissions and non-deleted owner folders (`apps/api/src/services/sharing.ts`).
+
+### Security
+- Hardened Google OAuth email collision handling in `apps/api/src/routes/auth.ts`: refuse linking to verified password accounts, and when claiming an unverified password account clear `passwordHash`, revoke existing sessions, and mark email verified atomically via `db.batch`.
+- Enforced parent folder ownership checks on folder moves and blocked non-owners from moving files to root or into another user's folder (`apps/api/src/routes/files.ts`).
+- Expanded unsafe inline MIME detection (including XML/`+xml` types) and added `Content-Security-Policy: sandbox` for non-PDF inline responses in `apps/api/src/services/sharing.ts`, plus `sandbox=""` on text preview iframes in `apps/web/src/pages/PublicSharePage.tsx`.
+
+### Added
 - Regression tests covering inline preview MIME/CSP sanitization, Google OAuth account-linking refusal, `save_both` Drive copying, cross-owner file moves, invalid folder `parentId` moves, concurrent/disconnected sync rejection, duplicate `preparing` idempotency keys, and expired `isAuthExpiredError` reconciliation (`9` test files / `49` tests total).
 
 ### Changed
