@@ -6,7 +6,7 @@ import { apiKeys, files, folders, passwordResetTokens, sessions, storageAccounts
 import { createProviderAdapter } from './providers/factory.js';
 import { getRecycleRetentionDays } from './services/settings.js';
 import { refreshStaleAccountQuotas } from './services/quota-monitor.js';
-import { recoverStaleSyncs } from './services/sync.js';
+import { recoverStaleSyncs, runScheduledSyncs } from './services/sync.js';
 import { cleanupExpiredUploads, reconcileStaleUploads, refundAccountQuotas } from './services/uploads.js';
 import type { WorkerBindings } from './types/hono.js';
 
@@ -114,6 +114,14 @@ export default {
         } catch (err) {
           console.error(
             'Cron quota refresh failed:',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        try {
+          await runScheduledSyncs();
+        } catch (err) {
+          console.error(
+            'Cron background sync failed:',
             err instanceof Error ? err.message : String(err),
           );
         }

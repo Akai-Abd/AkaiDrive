@@ -1,13 +1,28 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Check, CheckCircle2, Copy, Shield, Trash2, User as UserIcon, XCircle } from 'lucide-react';
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Pencil,
+  Plus,
+  Route,
+  Shield,
+  Trash2,
+  User as UserIcon,
+  XCircle,
+} from 'lucide-react';
 import type { DriveAccessStatus, RoutingPolicy } from '@akaidrive/shared';
-import { ConfirmModal } from '../components/Modal';
-import { Alert, Badge, Button, PageHeader } from '../components/ui';
+import { ConfirmModal, Modal } from '../components/Modal';
+import { Alert, Badge, Button, EmptyState, PageHeader } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { apiRequest } from '../lib/api';
-import { formatRelativeTime } from '../lib/format';
-import { copyToClipboard } from '../lib/ui-helpers';
+import { formatBytes, formatRelativeTime } from '../lib/format';
+import {
+  buildFolderPathOptions,
+  copyToClipboard,
+  type FolderPathInput,
+} from '../lib/ui-helpers';
 
 interface AdminUser {
   id: string;
@@ -23,6 +38,616 @@ interface AdminUser {
 }
 
 type SettingsTabId = 'profile' | 'security' | 'admin';
+
+interface RoutingRuleItem {
+  id: string;
+  name: string;
+  priority: number;
+  isEnabled: boolean;
+  matchFolderId: string | null;
+  matchMimePrefix: string | null;
+  matchExtension: string | null;
+  minSizeBytes: number | null;
+  maxSizeBytes: number | null;
+  targetAccountId: string | null;
+  policyOverride: RoutingPolicy | null;
+  createdAt: string;
+}
+
+interface StorageAccountOption {
+  id: string;
+  displayName: string;
+  status: string;
+  isEnabled: boolean;
+}
+
+const POLICY_LABELS: Record<RoutingPolicy, string> = {
+  most_available: 'Most Available',
+  round_robin: 'Round-Robin',
+  priority: 'Priority Order',
+};
+
+const MB_BYTES = 1024 * 1024;
+
+function parseMbToBytes(raw: string): number | null | 'invalid' {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return 'invalid';
+  const bytes = Math.round(parsed * MB_BYTES);
+  return Number.isSafeInteger(bytes) ? bytes : 'invalid';
+}
+
+function bytesToMbInput(bytes: number | null): string {
+  if (bytes === null) return '';
+  const mb = bytes / MB_BYTES;
+  return Number.isInteger(mb) ? String(mb) : String(Number(mb.toFixed(2)));
+}
+
+function RoutingRulesSection() {
+  const { toast } = useToast();
+  const nameId = useId();
+  const priorityId = useId();
+  const enabledId = useId();
+  const folderId = useId();
+  const mimeId = useId();
+  const extId = useId();
+  const minSizeId = useId();
+  const maxSizeId = useId();
+  const targetAccountId = useId();
+  const policyOverrideId = useId();
+
+  const [rules, setRules] = useState<RoutingRuleItem[]>([]);
+  const [accounts, setAccounts] = useState<StorageAccountOption[]>([]);
+  const [folders, setFolders] = useState<FolderPathInput[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RoutingRuleItem | null>(null);
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingRule, setEditingRule] = useState<RoutingRuleItem | null>(null);
+  const [formName, setFormName] = useState('');
+  const [formPriority, setFormPriority] = useState('100');
+  const [formEnabled, setFormEnabled] = useState(true);
+  const [formFolderId, setFormFolderId] = useState('');
+  const [formMimePrefix, setFormMimePrefix] = useState('');
+  const [formExtension, setFormExtension] = useState('');
+  const [formMinMb, setFormMinMb] = useState('');
+  const [formMaxMb, setFormMaxMb] = useState('');
+  const [formTargetAccountId, setFormTargetAccountId] = useState('');
+  const [formPolicyOverride, setFormPolicyOverride] = useState('');
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const folderOptions = useMemo(() => buildFolderPathOptions(folders), [folders]);
+  const folderLabelMap = useMemo(
+    () => new Map(folderOptions.map((option) => [option.id, option.label])),
+    [folderOptions],
+  );
+  const accountLabelMap = useMemo(
+    () => new Map(accounts.map((account) => [account.id, account.displayName])),
+    [accounts],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setLoadError('');
+
+    void Promise.all([
+      apiRequest<RoutingRuleItem[]>('/api/routing-rules'),
+      apiRequest<StorageAccountOption[]>('/api/storage-accounts').catch(() => [] as StorageAccountOption[]),
+      apiRequest<FolderPathInput[]>('/api/folders/tree').catch(() => [] as FolderPathInput[]),
+    ])
+      .then(([ruleRows, accountRows, folderRows]) => {
+        if (cancelled) return;
+        setRules(ruleRows);
+        setAccounts(accountRows);
+        setFolders(folderRows);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(err instanceof Error ? err.message : 'Failed to load routing rules');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const openCreateModal = () => {
+    setEditingRule(null);
+    setFormName('');
+    setFormPriority('100');
+    setFormEnabled(true);
+    setFormFolderId('');
+    setFormMimePrefix('');
+    setFormExtension('');
+    setFormMinMb('');
+    setFormMaxMb('');
+    setFormTargetAccountId('');
+    setFormPolicyOverride('');
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const openEditModal = (rule: RoutingRuleItem) => {
+    setEditingRule(rule);
+    setFormName(rule.name);
+    setFormPriority(String(rule.priority));
+    setFormEnabled(rule.isEnabled);
+    setFormFolderId(rule.matchFolderId ?? '');
+    setFormMimePrefix(rule.matchMimePrefix ?? '');
+    setFormExtension(rule.matchExtension ?? '');
+    setFormMinMb(bytesToMbInput(rule.minSizeBytes));
+    setFormMaxMb(bytesToMbInput(rule.maxSizeBytes));
+    setFormTargetAccountId(rule.targetAccountId ?? '');
+    setFormPolicyOverride(rule.policyOverride ?? '');
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const sortRules = (list: RoutingRuleItem[]) =>
+    [...list].sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    });
+
+  const handleSaveRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = formName.trim();
+    if (!trimmedName) {
+      setFormError('Rule name is required.');
+      return;
+    }
+
+    const parsedPriority = Number.parseInt(formPriority, 10);
+    if (!Number.isFinite(parsedPriority) || parsedPriority < 0 || parsedPriority > 10_000) {
+      setFormError('Priority must be an integer between 0 and 10000.');
+      return;
+    }
+
+    const minSizeBytes = parseMbToBytes(formMinMb);
+    const maxSizeBytes = parseMbToBytes(formMaxMb);
+    if (minSizeBytes === 'invalid' || maxSizeBytes === 'invalid') {
+      setFormError('Size bounds must be non-negative numbers.');
+      return;
+    }
+    if (minSizeBytes !== null && maxSizeBytes !== null && minSizeBytes > maxSizeBytes) {
+      setFormError('Minimum size must be less than or equal to maximum size.');
+      return;
+    }
+
+    if (!formTargetAccountId && !formPolicyOverride) {
+      setFormError('Select a target Drive, a policy override, or both.');
+      return;
+    }
+
+    setSaving(true);
+    setFormError('');
+    const payload = {
+      name: trimmedName,
+      priority: parsedPriority,
+      isEnabled: formEnabled,
+      matchFolderId: formFolderId || null,
+      matchMimePrefix: formMimePrefix.trim() || null,
+      matchExtension: formExtension.trim() || null,
+      minSizeBytes,
+      maxSizeBytes,
+      targetAccountId: formTargetAccountId || null,
+      policyOverride: (formPolicyOverride as RoutingPolicy) || null,
+    };
+
+    try {
+      if (editingRule) {
+        const updated = await apiRequest<RoutingRuleItem>(`/api/routing-rules/${editingRule.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        setRules((prev) => sortRules(prev.map((r) => (r.id === updated.id ? updated : r))));
+        toast.success(`Updated routing rule "${updated.name}".`);
+      } else {
+        const created = await apiRequest<RoutingRuleItem>('/api/routing-rules', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setRules((prev) => sortRules([...prev, created]));
+        toast.success(`Created routing rule "${created.name}".`);
+      }
+      setModalOpen(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save routing rule');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleRuleEnabled = async (rule: RoutingRuleItem) => {
+    setBusyRuleId(rule.id);
+    try {
+      const updated = await apiRequest<RoutingRuleItem>(`/api/routing-rules/${rule.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isEnabled: !rule.isEnabled }),
+      });
+      setRules((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      toast.success(`${updated.isEnabled ? 'Enabled' : 'Paused'} rule "${updated.name}".`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update routing rule');
+    } finally {
+      setBusyRuleId(null);
+    }
+  };
+
+  const deleteRule = async (rule: RoutingRuleItem) => {
+    try {
+      await apiRequest(`/api/routing-rules/${rule.id}`, { method: 'DELETE' });
+      setRules((prev) => prev.filter((r) => r.id !== rule.id));
+      toast.success(`Deleted routing rule "${rule.name}".`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete routing rule';
+      toast.error(msg);
+      throw err instanceof Error ? err : new Error(msg);
+    }
+  };
+
+  const formatMatchSummary = (rule: RoutingRuleItem) => {
+    const parts: string[] = [];
+    if (rule.matchFolderId) {
+      parts.push(`Folder: ${folderLabelMap.get(rule.matchFolderId) ?? 'Folder'}`);
+    }
+    if (rule.matchMimePrefix) {
+      parts.push(`MIME: ${rule.matchMimePrefix}`);
+    }
+    if (rule.matchExtension) {
+      parts.push(`Ext: .${rule.matchExtension}`);
+    }
+    if (rule.minSizeBytes !== null && rule.maxSizeBytes !== null) {
+      parts.push(`${formatBytes(rule.minSizeBytes)}–${formatBytes(rule.maxSizeBytes)}`);
+    } else if (rule.minSizeBytes !== null) {
+      parts.push(`≥ ${formatBytes(rule.minSizeBytes)}`);
+    } else if (rule.maxSizeBytes !== null) {
+      parts.push(`≤ ${formatBytes(rule.maxSizeBytes)}`);
+    }
+    return parts.length > 0 ? parts.join(' · ') : 'All auto-routed uploads';
+  };
+
+  return (
+    <div className="p-5 sm:p-6 rounded-2xl surface-card space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="font-bold text-zinc-900 dark:text-zinc-100">Conditional Routing Rules</h2>
+          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+            First matching enabled rule (lowest priority number) wins. Target Drive falls back gracefully if full or unavailable.
+          </p>
+        </div>
+        <Button size="sm" variant="primary" onClick={openCreateModal}>
+          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Add Rule</span>
+        </Button>
+      </div>
+
+      {loadError && (
+        <Alert tone="error" onDismiss={() => setLoadError('')}>
+          {loadError}
+        </Alert>
+      )}
+
+      {loading ? (
+        <p className="text-xs text-zinc-500 dark:text-zinc-400 py-2">Loading routing rules...</p>
+      ) : rules.length === 0 ? (
+        <EmptyState
+          icon={Route}
+          title="No conditional routing rules"
+          description="Route uploads by folder, MIME prefix, extension, or file size to a specific Drive or policy."
+          className="py-8"
+        />
+      ) : (
+        <div className="divide-y divide-zinc-200/70 dark:divide-white/10">
+          {rules.map((rule) => {
+            const targetLabel = rule.targetAccountId
+              ? accountLabelMap.get(rule.targetAccountId) ?? 'Drive'
+              : null;
+            return (
+              <div
+                key={rule.id}
+                className="py-3 flex flex-wrap items-center justify-between gap-3 text-sm"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone="indigo" className="tabular-nums">
+                      #{rule.priority}
+                    </Badge>
+                    <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                      {rule.name}
+                    </span>
+                    <Badge tone={rule.isEnabled ? 'success' : 'neutral'} dot>
+                      {rule.isEnabled ? 'Enabled' : 'Paused'}
+                    </Badge>
+                  </div>
+                  <div className="text-xs text-zinc-500 dark:text-zinc-400 break-words">
+                    {formatMatchSummary(rule)}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-300">
+                    {targetLabel && <Badge tone="neutral">Drive: {targetLabel}</Badge>}
+                    {rule.policyOverride && (
+                      <Badge tone="neutral">
+                        {targetLabel ? 'Fallback' : 'Policy'}: {POLICY_LABELS[rule.policyOverride]}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rule.isEnabled}
+                      disabled={busyRuleId === rule.id}
+                      onChange={() => void toggleRuleEnabled(rule)}
+                      aria-label={`Toggle ${rule.name}`}
+                      className="accent-indigo-600 w-4 h-4 cursor-pointer disabled:opacity-50"
+                    />
+                    <span className="hidden sm:inline">{rule.isEnabled ? 'On' : 'Off'}</span>
+                  </label>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    onClick={() => openEditModal(rule)}
+                    aria-label={`Edit ${rule.name}`}
+                    title="Edit rule"
+                  >
+                    <Pencil className="w-4 h-4" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="outline-danger"
+                    onClick={() => setDeleteTarget(rule)}
+                    aria-label={`Delete ${rule.name}`}
+                    title="Delete rule"
+                  >
+                    <Trash2 className="w-4 h-4" aria-hidden="true" />
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <Modal
+        open={modalOpen}
+        onClose={() => {
+          if (!saving) setModalOpen(false);
+        }}
+        title={editingRule ? 'Edit Routing Rule' : 'Add Routing Rule'}
+        subtitle="Rules run in ascending priority order on auto-routed uploads."
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={(e) => void handleSaveRule(e)} className="space-y-4">
+          {formError && <Alert tone="error">{formError}</Alert>}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2">
+              <label
+                htmlFor={nameId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Rule Name
+              </label>
+              <input
+                id={nameId}
+                required
+                maxLength={120}
+                placeholder="e.g. Route large videos"
+                value={formName}
+                onChange={(e) => setFormName(e.target.value)}
+                className="input-field py-2"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={priorityId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Priority
+              </label>
+              <input
+                id={priorityId}
+                type="number"
+                min="0"
+                max="10000"
+                required
+                value={formPriority}
+                onChange={(e) => setFormPriority(e.target.value)}
+                className="input-field py-2 tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor={folderId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Folder (optional)
+              </label>
+              <select
+                id={folderId}
+                value={formFolderId}
+                onChange={(e) => setFormFolderId(e.target.value)}
+                className="input-field py-2"
+              >
+                <option value="">Any folder</option>
+                {folderOptions.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor={mimeId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                MIME Prefix (optional)
+              </label>
+              <input
+                id={mimeId}
+                placeholder="e.g. video/"
+                value={formMimePrefix}
+                onChange={(e) => setFormMimePrefix(e.target.value)}
+                className="input-field py-2"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label
+                htmlFor={extId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Extension
+              </label>
+              <input
+                id={extId}
+                placeholder="e.g. mp4"
+                value={formExtension}
+                onChange={(e) => setFormExtension(e.target.value)}
+                className="input-field py-2"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={minSizeId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Min Size (MB)
+              </label>
+              <input
+                id={minSizeId}
+                type="number"
+                min="0"
+                step="any"
+                placeholder="Any"
+                value={formMinMb}
+                onChange={(e) => setFormMinMb(e.target.value)}
+                className="input-field py-2 tabular-nums"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={maxSizeId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Max Size (MB)
+              </label>
+              <input
+                id={maxSizeId}
+                type="number"
+                min="0"
+                step="any"
+                placeholder="Any"
+                value={formMaxMb}
+                onChange={(e) => setFormMaxMb(e.target.value)}
+                className="input-field py-2 tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor={targetAccountId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Target Drive
+              </label>
+              <select
+                id={targetAccountId}
+                value={formTargetAccountId}
+                onChange={(e) => setFormTargetAccountId(e.target.value)}
+                className="input-field py-2"
+              >
+                <option value="">None (use policy)</option>
+                {accounts.map((account) => (
+                  <option key={account.id} value={account.id}>
+                    {account.displayName}
+                    {!account.isEnabled || account.status !== 'connected' ? ` (${account.status})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label
+                htmlFor={policyOverrideId}
+                className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1"
+              >
+                Policy Override
+              </label>
+              <select
+                id={policyOverrideId}
+                value={formPolicyOverride}
+                onChange={(e) => setFormPolicyOverride(e.target.value)}
+                className="input-field py-2"
+              >
+                <option value="">Default global policy</option>
+                <option value="most_available">Most Available Space</option>
+                <option value="round_robin">Round-Robin</option>
+                <option value="priority">Priority Order</option>
+              </select>
+            </div>
+          </div>
+
+          <label
+            htmlFor={enabledId}
+            className="inline-flex items-center gap-2 text-sm text-zinc-700 dark:text-zinc-300 cursor-pointer"
+          >
+            <input
+              id={enabledId}
+              type="checkbox"
+              checked={formEnabled}
+              onChange={(e) => setFormEnabled(e.target.checked)}
+              className="accent-indigo-600 w-4 h-4 cursor-pointer"
+            />
+            <span>Rule enabled</span>
+          </label>
+
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" onClick={() => setModalOpen(false)} disabled={saving}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" loading={saving}>
+              {saving ? 'Saving...' : editingRule ? 'Save Rule' : 'Create Rule'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="Delete Routing Rule"
+        message={
+          deleteTarget
+            ? `Delete routing rule "${deleteTarget.name}"? Future uploads will fall through to remaining rules or your default routing policy.`
+            : 'Delete this routing rule?'
+        }
+        confirmLabel="Delete Rule"
+        danger
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await deleteRule(deleteTarget);
+        }}
+      />
+    </div>
+  );
+}
 
 const DRIVE_ACCESS_RANK: Record<DriveAccessStatus, number> = {
   pending: 0,
@@ -437,7 +1062,7 @@ export function SettingsPage() {
           role="tabpanel"
           aria-labelledby={tabDomId('profile')}
           tabIndex={0}
-          className="focus:outline-none"
+          className="space-y-5 focus:outline-none"
         >
           <form onSubmit={(e) => void savePreferences(e)} className="p-5 sm:p-6 rounded-2xl surface-card space-y-4">
             <h2 className="font-bold text-zinc-900 dark:text-zinc-100">
@@ -497,6 +1122,8 @@ export function SettingsPage() {
               {savingPreferences ? 'Saving...' : 'Save Preferences'}
             </Button>
           </form>
+
+          <RoutingRulesSection />
         </div>
       )}
 

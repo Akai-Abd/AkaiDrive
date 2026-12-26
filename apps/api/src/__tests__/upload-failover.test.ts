@@ -218,6 +218,7 @@ describe('Upload provider failover', () => {
       [makeAccount(ACC_A_ID, 'Drive A', 10_000), makeAccount(ACC_B_ID, 'Drive B', 6_000)],
       [],
       [],
+      [], // routingRules
       [{ totalReserved: 1_000 }],
     ];
 
@@ -236,7 +237,7 @@ describe('Upload provider failover', () => {
   });
 
   it('should throw PROVIDER_UNAVAILABLE when all accounts are excluded', async () => {
-    mockState.selectQueue = [[makeAccount(ACC_A_ID, 'Drive A', 10_000)], [], []];
+    mockState.selectQueue = [[makeAccount(ACC_A_ID, 'Drive A', 10_000)], [], [], []];
 
     await expect(
       reserveDestinationAndCreateUpload({
@@ -303,6 +304,7 @@ describe('Upload provider failover', () => {
       [makeAccount(ACC_A_ID, 'Drive A', 10_000), makeAccount(ACC_B_ID, 'Drive B', 6_000)],
       [],
       [],
+      [], // routingRules
       [{ totalReserved: 1_000 }],
     ];
 
@@ -347,6 +349,7 @@ describe('Upload provider failover', () => {
       [makeAccount(ACC_A_ID, 'Drive A', 10_000), makeAccount(ACC_B_ID, 'Drive B', 6_000)],
       [],
       [],
+      [], // routingRules
       [{ totalReserved: 1_000 }],
     ];
 
