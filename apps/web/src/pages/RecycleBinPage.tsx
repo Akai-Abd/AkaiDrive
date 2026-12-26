@@ -103,30 +103,44 @@ export function RecycleBinPage() {
 
   const runBulkPermanentDelete = async (ids: string[]) => {
     setError('');
-    let deletedCount = 0;
+    let affectedCount = 0;
+    let failedCount = 0;
     try {
       for (let i = 0; i < ids.length; i += 200) {
         const chunk = ids.slice(i, i + 200);
-        await apiRequest('/api/files/bulk', {
+        const res = await apiRequest<{ affected: number; failed: number }>('/api/files/bulk', {
           method: 'POST',
           body: JSON.stringify({
             action: 'permanent_delete',
             fileIds: chunk,
           }),
         });
-        deletedCount += chunk.length;
+        affectedCount += res.affected;
+        failedCount += res.failed;
+      }
+      await load({ showSkeleton: false });
+      if (failedCount > 0) {
+        const message =
+          affectedCount > 0
+            ? `Permanently deleted ${affectedCount} file${affectedCount === 1 ? '' : 's'}, but ${failedCount} failed and remain in the recycle bin.`
+            : `Failed to permanently delete ${failedCount} file${failedCount === 1 ? '' : 's'}.`;
+        setError(message);
+        toast.error(message);
+        return;
       }
       toast.success(
-        `Permanently deleted ${deletedCount} file${deletedCount === 1 ? '' : 's'}.`,
+        `Permanently deleted ${affectedCount} file${affectedCount === 1 ? '' : 's'}.`,
       );
-      await load({ showSkeleton: false });
     } catch (err) {
       const baseMessage = err instanceof Error ? err.message : 'Permanent delete failed';
+      const summaryParts: string[] = [];
+      if (affectedCount > 0) summaryParts.push(`${affectedCount} deleted`);
+      if (failedCount > 0) summaryParts.push(`${failedCount} failed`);
       const message =
-        deletedCount > 0
-          ? `${baseMessage} (${deletedCount} of ${ids.length} deleted before failure)`
+        summaryParts.length > 0
+          ? `${baseMessage} (${summaryParts.join(', ')} before failure)`
           : baseMessage;
-      if (deletedCount > 0) {
+      if (affectedCount > 0) {
         await load({ showSkeleton: false });
       }
       setError(message);
