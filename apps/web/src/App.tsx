@@ -1,7 +1,11 @@
 import React, { Suspense } from 'react';
+import { MotionConfig } from 'framer-motion';
+import { Loader2 } from 'lucide-react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ToastProvider } from './context/ToastContext';
 import { UploadProvider } from './context/UploadContext';
 import { LoginPage } from './pages/LoginPage';
 
@@ -41,8 +45,20 @@ const TermsPage = React.lazy(() =>
 
 function RouteFallback() {
   return (
-    <div className="min-h-screen flex items-center justify-center text-sm text-slate-500">
-      Loading AkaiDrive...
+    <div
+      role="status"
+      aria-live="polite"
+      className="min-h-screen flex flex-col items-center justify-center gap-4 bg-zinc-50 text-zinc-500 dark:bg-[#09090b] dark:text-zinc-400"
+    >
+      <img
+        src="/logo.png"
+        alt="AkaiDrive"
+        className="h-12 w-12 rounded-2xl object-contain animate-pulse"
+      />
+      <div className="flex items-center gap-2 text-sm font-medium">
+        <Loader2 className="h-4 w-4 animate-spin text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
+        <span>Loading AkaiDrive...</span>
+      </div>
     </div>
   );
 }
@@ -95,12 +111,18 @@ function AppRoutes() {
 
 export function App() {
   return (
-    <BrowserRouter>
-      <AuthProvider>
-        <UploadProvider>
-          <AppRoutes />
-        </UploadProvider>
-      </AuthProvider>
-    </BrowserRouter>
+    <MotionConfig reducedMotion="user">
+      <ErrorBoundary>
+        <BrowserRouter>
+          <AuthProvider>
+            <ToastProvider>
+              <UploadProvider>
+                <AppRoutes />
+              </UploadProvider>
+            </ToastProvider>
+          </AuthProvider>
+        </BrowserRouter>
+      </ErrorBoundary>
+    </MotionConfig>
   );
 }
