@@ -1,3 +1,10 @@
+import type {
+  ApiKeyScope,
+  MigrationJobStatus,
+  RoutingPolicy,
+  ShareMode,
+  WebhookEventType,
+} from '@akaidrive/shared';
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 const uuidId = () =>
@@ -102,6 +109,8 @@ export const storageAccounts = sqliteTable(
     quotaUpdatedAt: nullableDate('quota_updated_at'),
     syncCursor: text('sync_cursor'),
     lastSyncedAt: nullableDate('last_synced_at'),
+    lowSpaceAlertPct: integer('low_space_alert_pct', { mode: 'number' }).notNull().default(90),
+    lastAlertedAt: nullableDate('last_alerted_at'),
     createdAt: nowDate('created_at'),
     updatedAt: nowDate('updated_at'),
   },
@@ -179,6 +188,7 @@ export const files = sqliteTable(
   },
   (t) => [
     index('files_user_folder_status_idx').on(t.userId, t.folderId, t.status),
+    index('files_user_checksum_size_idx').on(t.userId, t.checksum, t.sizeBytes),
     uniqueIndex('files_storage_provider_id_idx').on(t.storageAccountId, t.providerFileId),
   ],
 );
@@ -234,6 +244,11 @@ export const apiKeys = sqliteTable(
     name: text('name').notNull(),
     keyPrefix: text('key_prefix').notNull(),
     keyHash: text('key_hash').notNull().unique(),
+    scopesJson: text('scopes_json', { mode: 'json' })
+      .$type<ApiKeyScope[]>()
+      .notNull()
+      .default(['files:write']),
+    scopedFolderId: text('scoped_folder_id').references(() => folders.id, { onDelete: 'set null' }),
     expiresAt: nullableDate('expires_at'),
     revokedAt: nullableDate('revoked_at'),
     lastUsedAt: nullableDate('last_used_at'),
@@ -255,6 +270,13 @@ export const shares = sqliteTable(
     tokenPrefix: text('token_prefix').notNull(),
     passwordHash: text('password_hash'),
     allowDownload: integer('allow_download', { mode: 'boolean' }).notNull().default(true),
+    mode: text('mode').$type<ShareMode>().notNull().default('view'),
+    maxFileSizeBytes: integer('max_file_size_bytes', { mode: 'number' }),
+    maxTotalBytes: integer('max_total_bytes', { mode: 'number' }),
+    uploadedTotalBytes: integer('uploaded_total_bytes', { mode: 'number' }).notNull().default(0),
+    maxDownloads: integer('max_downloads', { mode: 'number' }),
+    accessCount: integer('access_count', { mode: 'number' }).notNull().default(0),
+    lastAccessedAt: nullableDate('last_accessed_at'),
     expiresAt: nullableDate('expires_at'),
     isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
     createdAt: nowDate('created_at'),
@@ -322,4 +344,101 @@ export const syncJobs = sqliteTable(
     finishedAt: nullableDate('finished_at'),
   },
   (t) => [index('sync_jobs_account_idx').on(t.storageAccountId, t.startedAt)],
+);
+
+export const migrationJobs = sqliteTable(
+  'migration_jobs',
+  {
+    id: uuidId(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    fileId: text('file_id')
+      .notNull()
+      .references(() => files.id, { onDelete: 'cascade' }),
+    sourceAccountId: text('source_account_id')
+      .notNull()
+      .references(() => storageAccounts.id, { onDelete: 'restrict' }),
+    destinationAccountId: text('destination_account_id')
+      .notNull()
+      .references(() => storageAccounts.id, { onDelete: 'restrict' }),
+    status: text('status').$type<MigrationJobStatus>().notNull().default('queued'),
+    bytesCopied: integer('bytes_copied', { mode: 'number' }).notNull().default(0),
+    totalBytes: integer('total_bytes', { mode: 'number' }).notNull(),
+    destUploadId: text('dest_upload_id'),
+    destProviderFileId: text('dest_provider_file_id'),
+    deleteSourceAfterVerify: integer('delete_source_after_verify', { mode: 'boolean' })
+      .notNull()
+      .default(true),
+    errorMessage: text('error_message'),
+    createdAt: nowDate('created_at'),
+    updatedAt: nowDate('updated_at'),
+    finishedAt: nullableDate('finished_at'),
+  },
+  (t) => [index('migration_jobs_user_status_idx').on(t.userId, t.status)],
+);
+
+export const routingRules = sqliteTable(
+  'routing_rules',
+  {
+    id: uuidId(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    priority: integer('priority', { mode: 'number' }).notNull().default(100),
+    isEnabled: integer('is_enabled', { mode: 'boolean' }).notNull().default(true),
+    matchFolderId: text('match_folder_id').references(() => folders.id, { onDelete: 'set null' }),
+    matchMimePrefix: text('match_mime_prefix'),
+    matchExtension: text('match_extension'),
+    minSizeBytes: integer('min_size_bytes', { mode: 'number' }),
+    maxSizeBytes: integer('max_size_bytes', { mode: 'number' }),
+    targetAccountId: text('target_account_id').references(() => storageAccounts.id, {
+      onDelete: 'set null',
+    }),
+    policyOverride: text('policy_override').$type<RoutingPolicy>(),
+    createdAt: nowDate('created_at'),
+    updatedAt: nowDate('updated_at'),
+  },
+  (t) => [index('routing_rules_user_priority_idx').on(t.userId, t.priority)],
+);
+
+export const webhooks = sqliteTable(
+  'webhooks',
+  {
+    id: uuidId(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    url: text('url').notNull(),
+    secretEncrypted: text('secret_encrypted').notNull(),
+    eventsJson: text('events_json', { mode: 'json' })
+      .$type<WebhookEventType[]>()
+      .notNull()
+      .default([]),
+    isEnabled: integer('is_enabled', { mode: 'boolean' }).notNull().default(true),
+    lastStatusCode: integer('last_status_code', { mode: 'number' }),
+    lastDeliveredAt: nullableDate('last_delivered_at'),
+    createdAt: nowDate('created_at'),
+    updatedAt: nowDate('updated_at'),
+  },
+  (t) => [index('webhooks_user_idx').on(t.userId)],
+);
+
+export const webhookDeliveries = sqliteTable(
+  'webhook_deliveries',
+  {
+    id: uuidId(),
+    webhookId: text('webhook_id')
+      .notNull()
+      .references(() => webhooks.id, { onDelete: 'cascade' }),
+    event: text('event').$type<WebhookEventType>().notNull(),
+    status: text('status').$type<'success' | 'failure'>().notNull(),
+    responseCode: integer('response_code', { mode: 'number' }),
+    errorMessage: text('error_message'),
+    durationMs: integer('duration_ms', { mode: 'number' }).notNull().default(0),
+    createdAt: nowDate('created_at'),
+  },
+  (t) => [index('webhook_deliveries_webhook_created_idx').on(t.webhookId, t.createdAt)],
 );
