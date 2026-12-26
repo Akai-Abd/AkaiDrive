@@ -1,6 +1,125 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
+import { Alert, Button } from './ui';
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'textarea:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'iframe',
+  'video[controls]',
+  'audio[controls]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+let openScrollLocks = 0;
+let savedBodyOverflow = '';
+const activeDialogStack: symbol[] = [];
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.tabIndex < 0 || el.getClientRects().length === 0) return false;
+    return window.getComputedStyle(el).visibility !== 'hidden';
+  });
+}
+
+/** Manages Escape dismissal, Tab focus trapping, scroll locking, and focus restoration for dialogs. */
+export function useDialogFocusAndScrollLock(
+  open: boolean,
+  containerRef: React.RefObject<HTMLElement | null>,
+  onClose: () => void,
+) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+
+    const dialogToken = Symbol('dialog');
+    activeDialogStack.push(dialogToken);
+
+    const previousFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    if (openScrollLocks === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    openScrollLocks += 1;
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (activeDialogStack[activeDialogStack.length - 1] !== dialogToken) return;
+      const container = containerRef.current;
+      if (!container) return;
+      if (!container.contains(document.activeElement)) {
+        const focusables = getFocusableElements(container);
+        if (focusables.length > 0) {
+          focusables[0].focus();
+        } else {
+          container.focus();
+        }
+      }
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (activeDialogStack[activeDialogStack.length - 1] !== dialogToken) return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (e.key !== 'Tab') return;
+
+      const container = containerRef.current;
+      if (!container) return;
+      const focusables = getFocusableElements(container);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        container.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+
+      if (e.shiftKey) {
+        if (active === first || active === container || !container.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !container.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onKeyDown);
+
+      const idx = activeDialogStack.indexOf(dialogToken);
+      if (idx !== -1) activeDialogStack.splice(idx, 1);
+
+      openScrollLocks = Math.max(0, openScrollLocks - 1);
+      if (openScrollLocks === 0) {
+        document.body.style.overflow = savedBodyOverflow;
+      }
+
+      if (previousFocused && previousFocused.isConnected) {
+        previousFocused.focus({ preventScroll: true });
+      }
+    };
+  }, [open, containerRef]);
+}
 
 interface ModalProps {
   open: boolean;
@@ -19,14 +138,11 @@ export function Modal({
   maxWidthClass = 'max-w-lg',
   children,
 }: ModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const titleId = useId();
+  const subtitleId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useDialogFocusAndScrollLock(open, dialogRef, onClose);
 
   return (
     <AnimatePresence>
@@ -35,34 +151,42 @@ export function Modal({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-2.5 sm:p-4 bg-slate-950/60 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-2.5 sm:p-4 bg-zinc-950/60 backdrop-blur-sm"
           onClick={onClose}
         >
           <motion.div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            aria-describedby={subtitle ? subtitleId : undefined}
+            tabIndex={-1}
             initial={{ opacity: 0, scale: 0.94, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 8 }}
             transition={{ type: 'spring', stiffness: 360, damping: 28 }}
-            className={`w-full ${maxWidthClass} max-h-[90dvh] flex flex-col glass-panel rounded-2xl overflow-hidden`}
+            className={`w-full ${maxWidthClass} max-h-[90dvh] flex flex-col glass-panel rounded-2xl overflow-hidden safe-pb sm:pb-0 focus:outline-none`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200/70 dark:border-slate-700/60 flex items-start justify-between gap-3 shrink-0">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-zinc-200/80 dark:border-white/10 flex items-start justify-between gap-3 shrink-0">
               <div className="min-w-0">
-                <h2 className="text-base font-bold truncate">{title}</h2>
+                <h2 id={titleId} className="text-base font-bold truncate text-zinc-900 dark:text-zinc-100">
+                  {title}
+                </h2>
                 {subtitle && (
-                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                  <p id={subtitleId} className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
                     {subtitle}
                   </p>
                 )}
               </div>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="icon"
                 onClick={onClose}
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800/70"
                 aria-label="Close dialog"
               >
-                <X className="w-4 h-4" />
-              </button>
+                <X className="w-4 h-4" aria-hidden="true" />
+              </Button>
             </div>
             <div className="p-4 sm:p-5 overflow-y-auto">{children}</div>
           </motion.div>
@@ -91,6 +215,7 @@ export function PromptModal({
   onClose: () => void;
   onSubmit: (value: string) => Promise<void> | void;
 }) {
+  const inputId = useId();
   const [value, setValue] = useState(initialValue);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -120,39 +245,31 @@ export function PromptModal({
   return (
     <Modal open={open} onClose={onClose} title={title} maxWidthClass="max-w-md">
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-        {error && (
-          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs">
-            {error}
-          </div>
-        )}
+        {error && <Alert tone="error">{error}</Alert>}
         <div>
-          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+          <label
+            htmlFor={inputId}
+            className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-1.5"
+          >
             {label}
           </label>
           <input
+            id={inputId}
             autoFocus
             required
             value={value}
             placeholder={placeholder}
             onChange={(e) => setValue(e.target.value)}
-            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300/80 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="input-field py-2.5"
           />
         </div>
         <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-medium"
-          >
+          <Button variant="secondary" onClick={onClose} disabled={busy}>
             Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={busy || !value.trim()}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-white text-sm font-semibold shadow-lg shadow-indigo-500/25"
-          >
+          </Button>
+          <Button type="submit" variant="primary" loading={busy} disabled={!value.trim()}>
             {busy ? 'Saving...' : submitLabel}
-          </button>
+          </Button>
         </div>
       </form>
     </Modal>
@@ -199,32 +316,19 @@ export function ConfirmModal({
   return (
     <Modal open={open} onClose={onClose} title={title} maxWidthClass="max-w-md">
       <div className="space-y-4">
-        {error && (
-          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs">
-            {error}
-          </div>
-        )}
-        <p className="text-sm text-slate-600 dark:text-slate-300">{message}</p>
+        {error && <Alert tone="error">{error}</Alert>}
+        <p className="text-sm text-zinc-600 dark:text-zinc-300">{message}</p>
         <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-medium"
-          >
+          <Button variant="secondary" onClick={onClose} disabled={busy}>
             Cancel
-          </button>
-          <button
-            type="button"
-            disabled={busy}
+          </Button>
+          <Button
+            variant={danger ? 'danger' : 'primary'}
+            loading={busy}
             onClick={() => void handleConfirm()}
-            className={`px-4 py-2 rounded-xl text-white text-sm font-semibold ${
-              danger
-                ? 'bg-rose-600 hover:bg-rose-500 shadow-lg shadow-rose-500/25'
-                : 'bg-indigo-600 hover:bg-indigo-500'
-            }`}
           >
             {busy ? 'Working...' : confirmLabel}
-          </button>
+          </Button>
         </div>
       </div>
     </Modal>
