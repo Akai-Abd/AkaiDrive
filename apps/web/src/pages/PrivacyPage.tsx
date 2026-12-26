@@ -1,44 +1,50 @@
 import React from 'react';
-import { ArrowLeft, Cloud, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, ShieldCheck } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 export function PrivacyPage() {
   return (
-    <div className="relative min-h-screen bg-slate-100 dark:bg-[#050816] text-slate-900 dark:text-slate-100 p-4 md:p-8">
-      <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div className="absolute -top-24 -left-24 w-[420px] h-[420px] rounded-full bg-indigo-500/20 blur-[120px]" />
-        <div className="absolute bottom-0 right-0 w-[400px] h-[400px] rounded-full bg-cyan-500/15 blur-[120px]" />
-      </div>
+    <div className="relative min-h-dvh bg-zinc-50 dark:bg-[#09090b] text-zinc-900 dark:text-zinc-100 p-4 md:p-8">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 opacity-70 dark:opacity-100"
+        style={{
+          backgroundImage:
+            'radial-gradient(640px 420px at 10% -5%, rgba(99, 102, 241, 0.12), transparent 70%), radial-gradient(560px 380px at 92% 12%, rgba(6, 182, 212, 0.09), transparent 70%)',
+        }}
+      />
 
       <main className="relative z-10 max-w-3xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Link
             to="/login"
-            className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400"
+            className="inline-flex items-center gap-2 text-sm font-medium text-zinc-600 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-400"
           >
-            <ArrowLeft className="w-4 h-4" /> Back to AkaiDrive
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" /> Back to AkaiDrive
           </Link>
-          <div className="inline-flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <ShieldCheck className="w-4 h-4 text-emerald-500" />
+          <div className="inline-flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+            <ShieldCheck className="w-4 h-4 text-emerald-500" aria-hidden="true" />
             Last updated: December 4, 2026
           </div>
         </div>
 
         <article className="rounded-3xl glass-panel p-6 md:p-10 space-y-7">
-          <header className="flex items-center gap-3 pb-4 border-b border-slate-200/70 dark:border-slate-800">
-            <div className="p-2.5 rounded-2xl bg-gradient-to-br from-indigo-500 to-cyan-500 text-white shadow-lg shadow-indigo-500/25">
-              <Cloud className="w-6 h-6" />
-            </div>
+          <header className="flex items-center gap-3 pb-4 border-b border-zinc-200/70 dark:border-white/10">
+            <img
+              src="/logo.png"
+              alt="AkaiDrive"
+              className="w-10 h-10 rounded-xl object-contain shrink-0"
+            />
             <div>
               <h1 className="text-2xl font-extrabold tracking-tight">AkaiDrive Privacy Policy</h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
                 How AkaiDrive handles your account information and Google Drive data
               </p>
             </div>
           </header>
 
-          <section className="space-y-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">1. Overview</h2>
+          <section className="space-y-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
+            <h2 className="text-base font-bold text-zinc-900 dark:text-white">1. Overview</h2>
             <p>
               AkaiDrive is a unified cloud storage manager that lets you connect your own Google
               Drive accounts, organize folders, stream file uploads and downloads, and share files
@@ -46,8 +52,8 @@ export function PrivacyPage() {
             </p>
           </section>
 
-          <section className="space-y-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+          <section className="space-y-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
+            <h2 className="text-base font-bold text-zinc-900 dark:text-white">
               2. Information We Collect
             </h2>
             <ul className="list-disc pl-5 space-y-1.5">
@@ -79,8 +85,8 @@ export function PrivacyPage() {
             </ul>
           </section>
 
-          <section className="space-y-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+          <section className="space-y-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
+            <h2 className="text-base font-bold text-zinc-900 dark:text-white">
               3. How We Use &amp; Store Data
             </h2>
             <ul className="list-disc pl-5 space-y-1.5">
@@ -103,8 +109,8 @@ export function PrivacyPage() {
             </ul>
           </section>
 
-          <section className="space-y-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+          <section className="space-y-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
+            <h2 className="text-base font-bold text-zinc-900 dark:text-white">
               4. Google API Services User Data Policy (Limited Use)
             </h2>
             <p>
@@ -122,14 +128,14 @@ export function PrivacyPage() {
             </p>
           </section>
 
-          <section className="space-y-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+          <section className="space-y-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
+            <h2 className="text-base font-bold text-zinc-900 dark:text-white">
               5. Retention, Revocation &amp; Deletion
             </h2>
             <ul className="list-disc pl-5 space-y-1.5">
               <li>
                 <strong>Disconnect or Revoke Access:</strong> You can disconnect any linked Google
-                Drive account inside AkaiDrive under <strong>Storage Accounts</strong> at any time,
+                Drive account inside AkaiDrive under <strong>Google Drives</strong> at any time,
                 or revoke AkaiDrive&apos;s permissions directly in your{' '}
                 <a
                   href="https://myaccount.google.com/permissions"
