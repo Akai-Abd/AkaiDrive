@@ -11,7 +11,11 @@ import { isValidUuid } from '../lib/validation.js';
 import { requireSession } from '../middleware/auth.js';
 import { createProviderAdapter } from '../providers/factory.js';
 import { isAuthExpiredError } from '../services/google-oauth.js';
-import { enqueueAccountEvacuation, MigrationError } from '../services/migrations.js';
+import {
+  enqueueAccountEvacuation,
+  MigrationError,
+  serializeMigrationJob,
+} from '../services/migrations.js';
 import { syncStorageAccount } from '../services/sync.js';
 import { getClientIp, parseJsonBody, type AppHono } from '../types/hono.js';
 
@@ -355,7 +359,7 @@ export function registerStorageRoutes(app: AppHono): void {
         id,
         parsed.data.destinationAccountId ?? null,
       );
-      return c.json({ success: true, data: jobs }, 201);
+      return c.json({ success: true, data: jobs.map(serializeMigrationJob) }, 201);
     } catch (err) {
       if (err instanceof MigrationError) {
         return c.json(

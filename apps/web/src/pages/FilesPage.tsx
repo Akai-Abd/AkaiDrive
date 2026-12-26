@@ -495,9 +495,34 @@ export function FilesPage() {
           current = { ...updated, fileName: current.fileName };
           working[i] = current;
           setMigrateJobs([...working]);
+          if (migrateAbortRef.current && (current.status === 'queued' || current.status === 'copying')) {
+            try {
+              await apiRequest(`/api/migrations/${current.id}/cancel`, { method: 'POST' });
+              current = { ...current, status: 'cancelled' };
+              working[i] = current;
+              setMigrateJobs([...working]);
+            } catch {
+              // Best-effort cancellation after active step settled
+            }
+            break;
+          }
         }
         if (current.status === 'completed') completedCount += 1;
         else if (current.status === 'failed') failedCount += 1;
+      }
+
+      if (migrateAbortRef.current) {
+        for (let i = 0; i < working.length; i++) {
+          if (working[i].status === 'queued' || working[i].status === 'copying') {
+            try {
+              await apiRequest(`/api/migrations/${working[i].id}/cancel`, { method: 'POST' });
+              working[i] = { ...working[i], status: 'cancelled' };
+            } catch {
+              // Best-effort cancellation
+            }
+          }
+        }
+        setMigrateJobs([...working]);
       }
 
       await reloadAll();

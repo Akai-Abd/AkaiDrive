@@ -1,5 +1,5 @@
 import type { MigrationJobStatus } from '@akaidrive/shared';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, type SQL } from 'drizzle-orm';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import { getDb } from '../db/index.js';
@@ -10,6 +10,7 @@ import {
   cancelMigrationJob,
   enqueueFileMigrations,
   MigrationError,
+  serializeMigrationJob,
   stepMigrationJob,
 } from '../services/migrations.js';
 import { parseJsonBody, type AppHono } from '../types/hono.js';
@@ -54,7 +55,7 @@ export function registerMigrationRoutes(app: AppHono): void {
         destinationAccountId: parsed.data.destinationAccountId ?? null,
         deleteSourceAfterVerify: parsed.data.deleteSourceAfterVerify ?? true,
       });
-      return c.json({ success: true, data: jobs }, 201);
+      return c.json({ success: true, data: jobs.map(serializeMigrationJob) }, 201);
     } catch (err) {
       if (err instanceof MigrationError) {
         return c.json(
@@ -83,11 +84,32 @@ export function registerMigrationRoutes(app: AppHono): void {
       );
     }
 
+    const sourceAccountId = c.req.query('sourceAccountId');
+    if (sourceAccountId && !isValidUuid(sourceAccountId)) {
+      return c.json(
+        {
+          success: false,
+          error: { code: 'VALIDATION_ERROR', message: 'Invalid sourceAccountId filter' },
+        },
+        400,
+      );
+    }
+
+    const activeOnlyRaw = c.req.query('activeOnly');
+    const activeOnly = activeOnlyRaw === '1' || activeOnlyRaw === 'true';
+
     const authUser = c.get('authUser')!;
     const db = getDb();
-    const whereClause = statusFilter
-      ? and(eq(migrationJobs.userId, authUser.id), eq(migrationJobs.status, statusFilter))
-      : eq(migrationJobs.userId, authUser.id);
+    const conditions: SQL[] = [eq(migrationJobs.userId, authUser.id)];
+    if (statusFilter) {
+      conditions.push(eq(migrationJobs.status, statusFilter));
+    }
+    if (sourceAccountId) {
+      conditions.push(eq(migrationJobs.sourceAccountId, sourceAccountId));
+    }
+    if (activeOnly) {
+      conditions.push(inArray(migrationJobs.status, ['queued', 'copying', 'verifying']));
+    }
 
     const rows = await db
       .select({
@@ -107,7 +129,7 @@ export function registerMigrationRoutes(app: AppHono): void {
       })
       .from(migrationJobs)
       .leftJoin(files, eq(migrationJobs.fileId, files.id))
-      .where(whereClause)
+      .where(and(...conditions))
       .orderBy(desc(migrationJobs.createdAt))
       .limit(100);
 
@@ -125,7 +147,7 @@ export function registerMigrationRoutes(app: AppHono): void {
 
     try {
       const updated = await stepMigrationJob(id, c.get('authUser')!.id);
-      return c.json({ success: true, data: updated });
+      return c.json({ success: true, data: serializeMigrationJob(updated) });
     } catch (err) {
       if (err instanceof MigrationError) {
         return c.json(

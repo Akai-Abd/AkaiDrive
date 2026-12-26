@@ -279,11 +279,8 @@ export function StorageAccountsPage() {
 
       let jobsToRun = jobs;
       if (jobsToRun.length === 0) {
-        const allJobs = await apiRequest<MigrationJobProgress[]>('/api/migrations');
-        jobsToRun = allJobs.filter(
-          (j) =>
-            j.sourceAccountId === evacuateTarget.id &&
-            (j.status === 'queued' || j.status === 'copying' || j.status === 'verifying'),
+        jobsToRun = await apiRequest<MigrationJobProgress[]>(
+          `/api/migrations?sourceAccountId=${encodeURIComponent(evacuateTarget.id)}&activeOnly=1`,
         );
         if (jobsToRun.length === 0) {
           setEvacuateJobs([]);
@@ -319,19 +316,51 @@ export function StorageAccountsPage() {
           current = updated;
           working[i] = updated;
           setEvacuateJobs([...working]);
+          if (evacuateAbortRef.current && (current.status === 'queued' || current.status === 'copying')) {
+            try {
+              await apiRequest(`/api/migrations/${current.id}/cancel`, { method: 'POST' });
+              current = { ...current, status: 'cancelled' };
+              working[i] = current;
+              setEvacuateJobs([...working]);
+            } catch {
+              // Best-effort cancellation after active step settled
+            }
+            break;
+          }
         }
         if (current.status === 'failed') failedCount += 1;
         if (current.status === 'cancelled') cancelledCount += 1;
       }
 
+      if (evacuateAbortRef.current) {
+        for (let i = 0; i < working.length; i++) {
+          if (working[i].status === 'queued' || working[i].status === 'copying') {
+            try {
+              await apiRequest(`/api/migrations/${working[i].id}/cancel`, { method: 'POST' });
+              working[i] = { ...working[i], status: 'cancelled' };
+              cancelledCount += 1;
+            } catch {
+              // Best-effort cancellation
+            }
+          }
+        }
+        setEvacuateJobs([...working]);
+      }
+
+      const stillActiveCount = working.filter(
+        (j) => j.status === 'queued' || j.status === 'copying' || j.status === 'verifying',
+      ).length;
+
       await load();
 
-      if (failedCount > 0 || cancelledCount > 0 || evacuateAbortRef.current) {
+      if (failedCount > 0 || cancelledCount > 0 || stillActiveCount > 0 || evacuateAbortRef.current) {
         setEvacuatePhase('error');
         setEvacuateError(
           failedCount > 0
             ? `${failedCount} file(s) failed to migrate. Remaining files were left untouched on "${evacuateTarget.displayName}".`
-            : 'Evacuation stopped before all files finished migrating.',
+            : stillActiveCount > 0
+              ? `${stillActiveCount} file(s) are still migrating or waiting. Wait for them to finish and retry.`
+              : 'Evacuation stopped before all files finished migrating.',
         );
       } else {
         setEvacuatePhase('ready');

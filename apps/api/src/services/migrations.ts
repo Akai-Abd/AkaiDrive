@@ -12,9 +12,38 @@ import {
 } from './routing.js';
 
 export const MIGRATION_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB (64 × 256 KiB)
+const D1_IN_ARRAY_CHUNK_SIZE = 50;
 
 const ACTIVE_MIGRATION_STATUSES = ['queued', 'copying', 'verifying'] as const;
 const EVACUATABLE_FILE_STATUSES = ['active', 'trashed', 'conflict'] as const;
+
+export function serializeMigrationJob<
+  T extends typeof migrationJobs.$inferSelect & { fileName?: string | null },
+>(row: T) {
+  return {
+    id: row.id,
+    fileId: row.fileId,
+    ...(row.fileName !== undefined ? { fileName: row.fileName } : {}),
+    sourceAccountId: row.sourceAccountId,
+    destinationAccountId: row.destinationAccountId,
+    status: row.status,
+    bytesCopied: row.bytesCopied,
+    totalBytes: row.totalBytes,
+    deleteSourceAfterVerify: row.deleteSourceAfterVerify,
+    errorMessage: row.errorMessage,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    finishedAt: row.finishedAt,
+  };
+}
+
+function chunkArray<T>(items: T[], size = D1_IN_ARRAY_CHUNK_SIZE): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
 
 export class MigrationError extends Error {
   constructor(
@@ -129,10 +158,15 @@ export async function enqueueFileMigrations(
     throw new MigrationError(400, 'VALIDATION_ERROR', 'At least one file ID is required.');
   }
 
-  const targetFiles = await db
-    .select()
-    .from(files)
-    .where(and(eq(files.userId, input.userId), inArray(files.id, uniqueIds)));
+  // Chunk inArray queries to stay well below Cloudflare D1's 100 bind-parameter limit.
+  const targetFiles: Array<typeof files.$inferSelect> = [];
+  for (const idChunk of chunkArray(uniqueIds)) {
+    const chunkRows = await db
+      .select()
+      .from(files)
+      .where(and(eq(files.userId, input.userId), inArray(files.id, idChunk)));
+    targetFiles.push(...chunkRows);
+  }
 
   if (targetFiles.length === 0) {
     throw new MigrationError(404, 'NOT_FOUND', 'No matching files found.');
@@ -159,19 +193,21 @@ export async function enqueueFileMigrations(
     }
   }
 
-  const existingActive = await db
-    .select({ fileId: migrationJobs.fileId })
-    .from(migrationJobs)
-    .where(
-      and(
-        eq(migrationJobs.userId, input.userId),
-        inArray(
-          migrationJobs.fileId,
-          eligibleFiles.map((f) => f.id),
+  const eligibleFileIds = eligibleFiles.map((f) => f.id);
+  const existingActive: Array<{ fileId: string }> = [];
+  for (const idChunk of chunkArray(eligibleFileIds)) {
+    const chunkRows = await db
+      .select({ fileId: migrationJobs.fileId })
+      .from(migrationJobs)
+      .where(
+        and(
+          eq(migrationJobs.userId, input.userId),
+          inArray(migrationJobs.fileId, idChunk),
+          inArray(migrationJobs.status, [...ACTIVE_MIGRATION_STATUSES]),
         ),
-        inArray(migrationJobs.status, [...ACTIVE_MIGRATION_STATUSES]),
-      ),
-    );
+      );
+    existingActive.push(...chunkRows);
+  }
 
   const activeFileIds = new Set(existingActive.map((r) => r.fileId));
   const filesToEnqueue = eligibleFiles.filter((f) => !activeFileIds.has(f.id));
@@ -367,6 +403,11 @@ export async function stepMigrationJob(
     if (file.storageAccountId !== claimed.sourceAccountId) {
       throw new Error('Source file moved to a different storage account before migration finished.');
     }
+    if (file.sizeBytes !== claimed.totalBytes) {
+      throw new Error(
+        `Source file size changed during migration (expected ${claimed.totalBytes} bytes, got ${file.sizeBytes} bytes).`,
+      );
+    }
     if (claimed.sourceAccountId === claimed.destinationAccountId) {
       throw new Error('Destination Drive must be different from source Drive.');
     }
@@ -433,7 +474,12 @@ export async function stepMigrationJob(
         if (match) {
           const rangeStart = Number(match[1]);
           const rangeEnd = Number(match[2]);
-          if (rangeStart !== startByte || rangeEnd !== endByte) {
+          const rangeTotal = match[3] === '*' ? null : Number(match[3]);
+          if (
+            rangeStart !== startByte ||
+            rangeEnd !== endByte ||
+            (rangeTotal !== null && rangeTotal !== totalBytes)
+          ) {
             throw new Error(`Unexpected Content-Range from source Drive: ${dl.contentRange}`);
           }
         }
