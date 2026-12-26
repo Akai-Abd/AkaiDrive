@@ -34,14 +34,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     allowRegistration: true,
     googleOAuthEnabled: false,
   });
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    const saved = localStorage.getItem('akaidrive_theme');
-    return saved === 'dark' ? 'dark' : 'light';
-  });
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light',
+  );
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
-    localStorage.setItem('akaidrive_theme', theme);
+    try {
+      localStorage.setItem('akaidrive_theme', theme);
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
   }, [theme]);
 
   const refreshUser = useCallback(async () => {
@@ -72,8 +77,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser]);
 
   const logout = useCallback(async () => {
-    await apiRequest('/api/auth/logout', { method: 'POST' });
-    setUser(null);
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+      setUser(null);
+    } catch (err) {
+      throw err;
+    }
   }, []);
 
   const toggleTheme = useCallback(() => {

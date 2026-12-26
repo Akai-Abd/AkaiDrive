@@ -5,6 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>AkaiDrive — Unified Google Drive Cloud</title>
     <link rel="icon" type="image/png" href="/logo.png" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('akaidrive_theme');
+          var isDark =
+            saved === 'dark'
+              ? true
+              : saved === 'light'
+                ? false
+                : Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.classList.toggle('dark', isDark);
+        } catch (e) {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

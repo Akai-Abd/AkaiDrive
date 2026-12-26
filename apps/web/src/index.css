@@ -26,6 +26,11 @@
   .font-mono {
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
+
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid rgba(99, 102, 241, 0.75);
+    outline-offset: 2px;
+  }
 }
 
 @keyframes shimmerSweep {
@@ -51,6 +56,99 @@
   box-shadow: 0 16px 40px -16px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
+@layer components {
+  .surface-card {
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(228, 228, 231, 0.95);
+    box-shadow: 0 1px 2px 0 rgba(24, 24, 27, 0.04);
+  }
+
+  .dark .surface-card {
+    background: rgba(24, 24, 27, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  }
+
+  .surface-muted {
+    background: rgba(244, 244, 245, 0.85);
+    border: 1px solid rgba(228, 228, 231, 0.8);
+  }
+
+  .dark .surface-muted {
+    background: rgba(39, 39, 42, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .table-head {
+    background: rgba(244, 244, 245, 0.9);
+    color: #71717a;
+    font-size: 0.75rem;
+    line-height: 1rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    border-bottom: 1px solid rgba(228, 228, 231, 0.9);
+  }
+
+  .dark .table-head {
+    background: rgba(39, 39, 42, 0.55);
+    color: #a1a1aa;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .input-field {
+    width: 100%;
+    border-radius: 0.75rem;
+    border: 1px solid rgba(212, 212, 216, 0.95);
+    background-color: rgba(255, 255, 255, 0.92);
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    color: #18181b;
+    transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+  }
+
+  .input-field::placeholder {
+    color: #a1a1aa;
+  }
+
+  .input-field:focus-visible {
+    outline: none;
+    border-color: #6366f1;
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.22);
+  }
+
+  .input-field:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+
+  .dark .input-field {
+    border-color: rgba(255, 255, 255, 0.12);
+    background-color: rgba(24, 24, 27, 0.82);
+    color: #f4f4f5;
+  }
+
+  .dark .input-field::placeholder {
+    color: #71717a;
+  }
+
+  .dark .input-field:focus-visible {
+    border-color: #818cf8;
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.28);
+  }
+}
+
+@layer utilities {
+  .safe-pb {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .safe-pt {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+}
+
 .progress-shimmer::after {
   content: '';
   position: absolute;
@@ -60,7 +158,27 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
   .progress-shimmer::after {
     animation: none !important;
+  }
+
+  .animate-pulse,
+  .animate-bounce {
+    animation: none !important;
+    opacity: 0.72;
+  }
+
+  .animate-spin {
+    animation: none !important;
+    opacity: 0.78;
   }
 }
